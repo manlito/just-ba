@@ -24,6 +24,6 @@ see `demo/README.md`; a relative path is from the repository root), the live dem
 without it the page says the demo is not in this build. The `docs` workflow builds
 the demo from poselib-gpu's sources and includes it (D148).
 
-The second runs every `>>>` example in the docstrings. CI's `docs` workflow does both on
-every push to main and publishes to Cloudflare Pages; started by hand, it publishes
-only with `deploy=true` (D148).
+The second runs every `>>>` example in the docstrings. CI's `docs` workflow runs by
+hand (`workflow_dispatch`, D171) and publishes to Cloudflare Pages only with
+`deploy=true`.
