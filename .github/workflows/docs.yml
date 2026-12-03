@@ -1,6 +1,5 @@
-# The documentation site (document 08, D119), with the live demo (D148). Runs on
-# every push to main and again after every successful release (release.yml), which
-# build the site and deploy it, and by hand:
+# The documentation site (document 08, D119), with the live demo (D148). Runs by
+# hand only (D171, replacing D148's push and release triggers):
 #
 #   gh workflow run docs                    # build, run the docstring examples
 #   gh workflow run docs -f deploy=true     # the same, then publish to Cloudflare Pages
@@ -15,8 +14,7 @@
 # (demo/web/gates.js, D157) are tested with Node first.
 #
 # The site shows the version last released (packaging/version.py latest), not the
-# checkout's project(VERSION): a push that releases deploys first with the version
-# before it, then again with its own once the release is up.
+# checkout's project(VERSION).
 #
 # Free hosted runner (D39). Deploying needs the repository secrets
 # CLOUDFLARE_API_TOKEN (permission "Cloudflare Pages: Edit") and
@@ -25,13 +23,6 @@
 name: docs
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["docs/**"]
-  workflow_run:
-    workflows: [release]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       deploy:
@@ -58,12 +49,9 @@ jobs:
   docs:
     name: build (and deploy) the site
     runs-on: ubuntu-24.04
-    # After a release only when it succeeded (a failed one changed no version).
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     env:
-      # A push or a release takes the defaults: the demo from poselib-gpu's main, and a deploy.
-      DEMO: ${{ github.event_name != 'workflow_dispatch' || inputs.demo }}
-      DEPLOY: ${{ github.event_name != 'workflow_dispatch' || inputs.deploy }}
+      DEMO: ${{ inputs.demo }}
+      DEPLOY: ${{ inputs.deploy }}
       EMSDK_VERSION: "7.0.0"
       DAWN_RELEASE: v20261113.214538
     steps:

@@ -1,9 +1,7 @@
 # Free hosted runners only (decision D39). No schedules, no GPU runners.
 #
-# Runs on every push to main, a merge included, in quick mode, and by hand (D148,
-# replacing D49's manual trigger). Not on pull requests: hosted minutes count against
-# the plan's quota, macOS at 10x and Windows at 2x. Pushes that change only the
-# planning notes in docs/ are skipped.
+# Runs by hand only (D171, replacing D148's push trigger): never on pushes or pull
+# requests, to keep hosted minutes low (macOS at 10x, Windows at 2x).
 #
 # Two modes (decision D61):
 #   quick (default): Linux and Windows build and test, Ceres parity without the
@@ -24,9 +22,6 @@ on:
         description: "Full run: add macOS (10x minutes) and slow tests"
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths-ignore: ["docs/**"]
 
 concurrency:
   group: ci-${{ github.ref }}

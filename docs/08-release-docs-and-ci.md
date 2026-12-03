@@ -19,7 +19,8 @@ working proof of concept. This document covers what that requires.
   (neither was `justba`). The name is not reserved until something is published
   under it.
 - Publishing: PyPI trusted publishing from the release workflow, so no long-lived
-  token is stored. The workflow runs on every push to main and publishes (D152); it
+  token is stored. The workflow runs by hand only (`workflow_dispatch`, D171,
+  replacing D152's push trigger) and publishes with `publish=true`; it
   uses no GitHub environment (D111); the pending publishers on PyPI are registered for `release.yml`. PyPI takes
   one pending publisher per workflow at a time, so the first release goes up one
   package at a time (D129).
@@ -28,12 +29,12 @@ working proof of concept. This document covers what that requires.
   patch bumped, or `project(VERSION)` in CMakeLists.txt when that is higher, so a
   minor or major release is an edit there (D114, D152). Each release is tagged
   `vX.Y.Z`.
-- Wheels and the sdist: `.github/workflows/release.yml`, on every push to main, or by
-  hand to build without publishing (D116, D152).
+- Wheels and the sdist: `.github/workflows/release.yml`, run by hand (D116, D171);
+  publishes only with `publish=true`.
 
 ### Release checklist
 
-Every merge to main is a release (D152), so the checks come before the merge:
+Releases are started by hand (`gh workflow run release -f publish=true`, D171):
 
 1. A GPU change: the GPU check by hand, `python bench/gpu_check.py` on the Mac (Metal)
    and on the laptop under Linux and Windows (CUDA); see document 05. To check the
@@ -41,8 +42,9 @@ Every merge to main is a release (D152), so the checks come before the merge:
    publishing, and `python bench/gpu_check.py --wheel <file>` takes one.
 2. A minor or major release: raise `project(VERSION)` in CMakeLists.txt in the same
    pull request. Otherwise the patch is bumped.
-3. Merge. The release workflow builds and tests every wheel, publishes them, and
-   tags `vX.Y.Z`; the docs workflow deploys the site.
+3. Run `gh workflow run release -f publish=true`. The release workflow builds and
+   tests every wheel, publishes them, and tags `vX.Y.Z`; run
+   `gh workflow run docs -f deploy=true` afterwards to deploy the site.
 4. A new package only (D129): its first upload fails until its pending publisher is
    added on PyPI; add it and re-run the failed publish job (`gh run rerun <run>
    --failed`; uploaded files are skipped).
@@ -71,10 +73,11 @@ Open points:
 
 ## Documentation
 
-Built by `docs-site/` (Sphinx, D119) and the `docs` workflow, which runs on every push
-to main and by hand (D148): it builds the live demo from poselib-gpu's sources, builds
-the site with warnings as errors, runs the docstring examples, and publishes to
-Cloudflare Pages (D112; by hand only with `deploy=true`). No previews on pull requests.
+Built by `docs-site/` (Sphinx, D119) and the `docs` workflow, which runs by hand only
+(`workflow_dispatch`, D171, replacing D148's push and release triggers): it builds the
+live demo from poselib-gpu's sources, builds the site with warnings as errors, runs
+the docstring examples, and publishes to Cloudflare Pages with `deploy=true` (D112).
+No previews on pull requests.
 
 | Part | Content | Source |
 |---|---|---|
@@ -118,8 +121,10 @@ step that cannot fail the run. That sits between the table below (hosted macOS "
 it proves reliable") and the decision at the end of this document (by hand, never
 in CI). D110 settles it: the step is removed and the Metal tests are run by hand.
 CI stays manual and light through milestone 6, and the release workflow is started
-by hand too (D111). Since D148 (2026-11-17) CI's quick mode and the docs workflow run
-on every push to main as well, never on pull requests. The table below is the plan for the public repository.
+by hand too (D111). D148 (2026-11-17) and D152 (2026-11-18) switched `ci.yml`,
+`docs.yml` and `release.yml` to run on pushes to main; D171 (2026-12-02) returned all
+three workflows to manual-trigger only (`workflow_dispatch`). The table below is the
+plan for the public repository.
 
 | Job | Runner | When | Cost |
 |---|---|---|---|
