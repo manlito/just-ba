@@ -1,5 +1,11 @@
 {
- "commit": "b0342e3",
+ "commit": "52f9316",
+ "commit_full": "52f93167ea88e49da8890df763963e039ce7b74b",
+ "date": "2026-12-23T05:41:12+00:00",
+ "build": {
+  "build_type": "Release",
+  "compiler": "AppleClang 21.0.0.21000503"
+ },
  "machine": {
   "system": "Darwin",
   "release": "25.6.0",
@@ -20,16 +26,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 850912.4606808367,
-   "final_cost": 13344.318143521685,
+   "final_cost": 13344.3182301831,
    "linear_solver": "iterative_schur",
    "iterations": 31,
    "accepted_steps": 31,
-   "linear_iterations": 2051,
+   "linear_iterations": 2040,
    "termination": "convergence",
-   "time_seconds": 0.4233,
-   "setup_seconds": 0.0008,
-   "cold_time_seconds": 0.4264,
-   "time_per_iteration": 0.01365483870967742
+   "time_seconds": 0.0601,
+   "setup_seconds": 0.0007,
+   "cold_time_seconds": 0.0689,
+   "time_per_iteration": 0.0019387096774193548
   },
   "problem-21-11315-pre": {
    "images": 21,
@@ -38,16 +44,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 4413239.31443223,
-   "final_cost": 30378.641122764828,
+   "final_cost": 30378.64770569088,
    "linear_solver": "iterative_schur",
    "iterations": 10,
    "accepted_steps": 10,
-   "linear_iterations": 911,
+   "linear_iterations": 893,
    "termination": "convergence",
-   "time_seconds": 0.1956,
-   "setup_seconds": 0.0011,
-   "cold_time_seconds": 0.1962,
-   "time_per_iteration": 0.01956
+   "time_seconds": 0.0202,
+   "setup_seconds": 0.0008,
+   "cold_time_seconds": 0.0262,
+   "time_per_iteration": 0.00202
   },
   "problem-16-22106-pre": {
    "images": 16,
@@ -56,16 +62,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 4185659.5182496756,
-   "final_cost": 18033.90435754237,
+   "final_cost": 18033.911656675402,
    "linear_solver": "iterative_schur",
    "iterations": 14,
    "accepted_steps": 14,
-   "linear_iterations": 669,
+   "linear_iterations": 722,
    "termination": "convergence",
-   "time_seconds": 0.277,
-   "setup_seconds": 0.0019,
-   "cold_time_seconds": 0.2845,
-   "time_per_iteration": 0.01978571428571429
+   "time_seconds": 0.0642,
+   "setup_seconds": 0.0018,
+   "cold_time_seconds": 0.0706,
+   "time_per_iteration": 0.004585714285714285
   },
   "problem-52-64053-pre": {
    "images": 52,
@@ -74,16 +80,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 11152062.772763025,
-   "final_cost": 249596.76336925366,
+   "final_cost": 248056.06786845147,
    "linear_solver": "iterative_schur",
    "iterations": 50,
-   "accepted_steps": 35,
-   "linear_iterations": 3570,
+   "accepted_steps": 37,
+   "linear_iterations": 2787,
    "termination": "no_convergence",
-   "time_seconds": 7.0765,
-   "setup_seconds": 0.0067,
-   "cold_time_seconds": 7.1272,
-   "time_per_iteration": 0.14153000000000002
+   "time_seconds": 1.6265,
+   "setup_seconds": 0.0058,
+   "cold_time_seconds": 1.6821,
+   "time_per_iteration": 0.03253
   },
   "problem-93-61203-pre": {
    "images": 93,
@@ -92,16 +98,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 5646900.249339232,
-   "final_cost": 145545.18418353805,
+   "final_cost": 145545.08028057404,
    "linear_solver": "iterative_schur",
-   "iterations": 15,
-   "accepted_steps": 15,
-   "linear_iterations": 1131,
+   "iterations": 17,
+   "accepted_steps": 17,
+   "linear_iterations": 1397,
    "termination": "convergence",
-   "time_seconds": 1.7695,
-   "setup_seconds": 0.0059,
-   "cold_time_seconds": 1.7647,
-   "time_per_iteration": 0.11796666666666668
+   "time_seconds": 0.524,
+   "setup_seconds": 0.0055,
+   "cold_time_seconds": 0.55,
+   "time_per_iteration": 0.030823529411764708
   },
   "synthetic-pinhole-50": {
    "images": 50,
@@ -116,10 +122,10 @@
    "accepted_steps": 6,
    "linear_iterations": 48,
    "termination": "convergence",
-   "time_seconds": 0.0574,
-   "setup_seconds": 0.0047,
-   "cold_time_seconds": 0.0611,
-   "time_per_iteration": 0.009566666666666666
+   "time_seconds": 0.0569,
+   "setup_seconds": 0.0039,
+   "cold_time_seconds": 0.0596,
+   "time_per_iteration": 0.009483333333333333
   },
   "synthetic-radial-free-30": {
    "images": 30,
@@ -128,16 +134,16 @@
    "relative_priors": 0,
    "global_priors": 0,
    "initial_cost": 1742174.1227471447,
-   "final_cost": 21290.03912176054,
+   "final_cost": 21290.487995899744,
    "linear_solver": "iterative_schur",
-   "iterations": 36,
-   "accepted_steps": 24,
-   "linear_iterations": 892,
+   "iterations": 31,
+   "accepted_steps": 21,
+   "linear_iterations": 749,
    "termination": "convergence",
-   "time_seconds": 0.6001,
-   "setup_seconds": 0.0022,
-   "cold_time_seconds": 0.6161,
-   "time_per_iteration": 0.016669444444444445
+   "time_seconds": 0.1544,
+   "setup_seconds": 0.002,
+   "cold_time_seconds": 0.1575,
+   "time_per_iteration": 0.004980645161290323
   },
   "synthetic-relative-priors-50": {
    "images": 50,
@@ -146,16 +152,16 @@
    "relative_priors": 150,
    "global_priors": 0,
    "initial_cost": 1421976.221955151,
-   "final_cost": 48788.51675708541,
+   "final_cost": 48788.51675708544,
    "linear_solver": "iterative_schur",
    "iterations": 4,
    "accepted_steps": 4,
    "linear_iterations": 22,
    "termination": "convergence",
-   "time_seconds": 0.0352,
-   "setup_seconds": 0.0041,
-   "cold_time_seconds": 0.0383,
-   "time_per_iteration": 0.0088
+   "time_seconds": 0.0349,
+   "setup_seconds": 0.0036,
+   "cold_time_seconds": 0.0438,
+   "time_per_iteration": 0.008725
   },
   "synthetic-global-similarity-50": {
    "images": 50,
@@ -164,16 +170,16 @@
    "relative_priors": 100,
    "global_priors": 50,
    "initial_cost": 1424692.7548414855,
-   "final_cost": 48622.711867668135,
+   "final_cost": 48622.71186766815,
    "linear_solver": "iterative_schur",
    "iterations": 4,
    "accepted_steps": 4,
    "linear_iterations": 27,
    "termination": "convergence",
-   "time_seconds": 0.0379,
-   "setup_seconds": 0.0042,
-   "cold_time_seconds": 0.0418,
-   "time_per_iteration": 0.009475
+   "time_seconds": 0.0374,
+   "setup_seconds": 0.0035,
+   "cold_time_seconds": 0.0406,
+   "time_per_iteration": 0.00935
   },
   "synthetic-opencv-30": {
    "images": 30,
@@ -188,10 +194,10 @@
    "accepted_steps": 4,
    "linear_iterations": 35,
    "termination": "convergence",
-   "time_seconds": 0.0196,
-   "setup_seconds": 0.0021,
-   "cold_time_seconds": 0.0216,
-   "time_per_iteration": 0.0049
+   "time_seconds": 0.0163,
+   "setup_seconds": 0.0018,
+   "cold_time_seconds": 0.0177,
+   "time_per_iteration": 0.004075
   }
  }
 }

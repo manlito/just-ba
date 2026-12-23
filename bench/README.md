@@ -57,9 +57,14 @@ are taken by hand on an otherwise idle machine; CI does not run this.
 | `rtx2070maxq-cuda-iterative.json` | The same laptop; CUDA backend, iterative_schur, `--large` |
 | `github-ubuntu-24.04.json` | CI's hosted Linux runner (4 threads), CPU backend, venice-52 left out; from a run of the CI job "benchmark gate (CPU)" at `9524cb8` (AMD EPYC 7763, 2 CPUs, GCC 13.3); times are compared only on that CPU model |
 
-The CPU and `metal-iterative` baselines, and GitHub's, predate D172 and D174: iteration
-counts have moved and times dropped, so a comparison with them reports differences
-until they are recorded again.
+The Mac's CPU and `metal-iterative` baselines were recorded again after D172 and D174, at
+`52f9316`. A macOS service kept one core busy meanwhile, and times were up to about 10%
+above those of a quieter run earlier that day. Counts and costs were the same in every
+run. On Metal the smallest problems (20 to 50 ms) vary by more than 10% from run to run,
+so repeat a comparison that reports only those as slower.
+
+GitHub's baseline predates D172: iteration counts have moved, so a comparison with it
+reports differences until it is recorded again from a CI run.
 
 The milestone 5 comparison with Caspar and bae, which `run.py` does not drive, is in
 `competitors/`.
