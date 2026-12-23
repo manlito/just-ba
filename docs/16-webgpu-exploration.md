@@ -38,11 +38,29 @@ app could use WebGPU alone, or at least good enough for a browser-only demo?
   main size range (D5), solves in about 4 s in Chrome; a single-threaded WebAssembly
   CPU solve of the 500-image walk takes 9.1 s against 0.66 s on WebGPU.
 
+**Update, 2026-12-22 (D173, D174).** The speeds in this document are those of the
+exploration. Since then the solver forms the reduced camera matrix on the GPU for long
+iterative solves too, and iterates on it on the host. Seconds, warm, before and after,
+on the same Mac:
+
+| Problem | Native, sparse | Native, iterative | Browser, iterative |
+|---|---|---|---|
+| ladybug-49 | 0.177 to 0.119 | 0.488 to 0.133 | 0.556 to 0.261 |
+| final-93 | 0.220 to 0.197 | 1.237 to 0.427 | 1.583 to 1.038 |
+| pinhole-50 | 0.059 to 0.052 | 0.043 to 0.045 | 0.057 to 0.051 |
+| radial, free intrinsics, 30 | 0.121 to 0.086 | 0.373 to 0.166 | 0.401 to 0.187 |
+| walk, 500 images | 0.093 to 0.084 | 0.588 to 0.133 | 0.558 to 0.261 |
+| walk, 2,000 images | 0.372 to 0.360 | 3.186 to 0.555 | 3.588 to 1.464 |
+
+Browser times are the best of two warm calls. In the browser the radial problem stops
+earlier on its flat minimum, at a cost 1.1e-4 higher. The single-threaded WebAssembly
+CPU solves the 500-image walk in 0.74 s instead of 7.9.
+
 ## What was built
 
 | Piece | Where | Notes |
 |---|---|---|
-| WGSL kernels | `backends/webgpu/kernels/solver.wgsl`, `linearize.wgsl` | A hand port of `backends/gpu/kernels/solver.inc`, kernel by kernel, the same arithmetic and order of additions. `linearize.wgsl` is instantiated per camera model by the host. |
+| WGSL kernels | `backends/webgpu/kernels/solver.wgsl`, `linearize.wgsl`, `tile_sums.wgsl` | A hand port of `backends/gpu/kernels/solver.inc`, kernel by kernel, the same arithmetic and order of additions. `linearize.wgsl` is instantiated per camera model by the host, `tile_sums.wgsl` per pair of block sizes (D173). |
 | Generated residuals in WGSL | `residuals/generated/wgsl/reprojection.wgsl` | A `WgslGenerator` in `residuals/symbolic/emit.py`. Every model takes intrinsics as `array<f32, 8>`, so one kernel body calls any of them. The other generated files are unchanged byte for byte. |
 | The device | `backends/webgpu/src/backend.cpp` | `gpu::Device` over `webgpu.h`: the same source natively (Dawn) and in the browser (Emscripten's emdawnwebgpu). About 620 lines. |
 | API | `BackendKind::WebGpu`, name `webgpu` | CLI, Python enum, `jba_gpu_check` and `bench/run.py` take it. |
@@ -53,8 +71,9 @@ app could use WebGPU alone, or at least good enough for a browser-only demo?
 WGSL has no pointers, and the shared host logic (D96) passes the kernels an `Args`
 structure of 69 device pointers. Rather than change that logic, the WebGPU device
 gives every buffer a range of one storage buffer, the heap, and hands out byte
-offsets in it as device addresses. Every allocation of the host logic happens before
-`bind()`, so the heap is created there, at its final size, with every initial value
+offsets in it as device addresses. The host logic allocates before
+`bind()`, so the heap is created there (and again, larger, with its contents copied,
+when a long iterative solve sets up its matrix, D174), at its final size, with every initial value
 written while mapped. `bind()` turns `Args`' pointers into word indices for a
 uniform `Args` in WGSL; each dispatch's `Op` goes into a ring of uniform slots read
 at a dynamic offset. Floats are bitcast from the heap's 32-bit words; structures

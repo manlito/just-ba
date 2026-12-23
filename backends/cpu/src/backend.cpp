@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "jba/cpu/depth.h"
+#include "jba/cpu/reduced.h"
 #include "jba/cpu/reprojection.h"
 #include "jba/cpu/system.h"
 #include "jba/loss.h"
@@ -19,47 +20,14 @@ namespace {
 
 constexpr double kMinDiagonal = 1e-6;  // Ceres's LM diagonal clamp
 constexpr double kMaxDiagonal = 1e32;
-constexpr int kResidualResetPeriod = 10;  // Ceres's conjugate gradients default
 // Observations per gather unit (see Impl::units). A pose block rarely has this many, so
 // it stays one unit; a shared intrinsics block, which sees every observation, does not.
 constexpr std::size_t kGatherUnit = 16384;
+// The cost of a pair of a point's observations in forming the reduced camera matrix,
+// per column it touches, over that of an observation in an implicit product, per
+// Jacobian column (Impl::plan_matrix).
+constexpr double kPairCost = 2.0;
 constexpr int kUnitFloats = kMaxParams * kMaxParams;  // the widest per-block sum: a preconditioner block
-
-// In-place inverse of a symmetric positive definite n x n matrix (row-major) by
-// Cholesky. Returns false if it is not positive definite.
-bool spd_inverse(double* A, int n) {
-  double L[kMaxParams > 6 ? kMaxParams * kMaxParams : 36] = {};
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j <= i; ++j) {
-      double s = A[i * n + j];
-      for (int k = 0; k < j; ++k) s -= L[i * n + k] * L[j * n + k];
-      if (i == j) {
-        if (!(s > 0) || !std::isfinite(s)) return false;
-        L[i * n + i] = std::sqrt(s);
-      } else {
-        L[i * n + j] = s / L[j * n + j];
-      }
-    }
-  }
-  // Inverse of L, then A^-1 = L^-T L^-1.
-  double Li[kMaxParams * kMaxParams] = {};
-  for (int i = 0; i < n; ++i) {
-    Li[i * n + i] = 1 / L[i * n + i];
-    for (int j = 0; j < i; ++j) {
-      double s = 0;
-      for (int k = j; k < i; ++k) s -= L[i * n + k] * Li[k * n + j];
-      Li[i * n + j] = s / L[i * n + i];
-    }
-  }
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j <= i; ++j) {
-      double s = 0;
-      for (int k = i; k < n; ++k) s += Li[k * n + i] * Li[k * n + j];
-      A[i * n + j] = A[j * n + i] = s;
-    }
-  }
-  return true;
-}
 
 }  // namespace
 
@@ -74,7 +42,35 @@ struct CpuBackend::Impl : System {
   double gmax = 0;
 
   // Step.
-  std::vector<double> d2_f, d2_e, Cinv, Pinv, t, dx_f, dx_e;
+  std::vector<double> d2_f, d2_e, Cinv, Pinv, Sdiag, t, dx_f, dx_e;
+
+  // Where block row A keeps its block with B, and B's row the transpose.
+  struct Owned {
+    std::int32_t b;
+    std::size_t at, mirror;
+  };
+
+  // The reduced camera system as a matrix (D172). The implicit product reads every
+  // observation's Jacobian, and memory bounds its speed; the matrix is a few hundred
+  // times smaller, but forming it costs a term per pair of a point's observations.
+  // It is formed once the step's conjugate gradients have taken, or by the last
+  // step's count will take, more iterations than its forming costs in products
+  // (form_after). That depends on the problem's structure and the iterations, never on
+  // time or threads. Both products are of the same system, up to rounding.
+  enum class Formed { Undecided, Never, Structure } formed = Formed::Undecided;
+  int form_after = 0;
+  int last_iterations = 0;
+  BlockMatrix S;
+  std::vector<std::vector<Owned>> owned;            // per block, the blocks right of the diagonal it forms
+  std::vector<std::int32_t> pose_b, intr_b, depth_b;  // per image, its blocks (-1 when fixed)
+  // Per point, the intrinsics and depth blocks its observations touch, each once, with
+  // E = sum of J^T J_x (size x 3) over the observations that touch it: a block shared
+  // by the point's images then costs one product instead of one per image.
+  std::vector<std::size_t> side_begin;
+  std::vector<std::int32_t> side_block;
+  std::vector<double> side_E;  // 3 kMaxParams each
+  bool side_current = false;   // of the current linearization
+  std::vector<std::int32_t> block_at;               // f offset -> block
 
   // Gather units: each camera-side block's observations in runs of at least
   // kGatherUnit, extended to the end of a point's observations (the preconditioner
@@ -93,6 +89,7 @@ struct CpuBackend::Impl : System {
 
   Impl(const Problem& p, const SolverOptions& o, const Gauge& gauge) : System(p, o, gauge) {
     Pinv.assign(pinv_size, 0.0);
+    Sdiag.assign(pinv_size, 0.0);
     block_units.push_back(0);
     for (std::size_t b = 0; b < fblocks.size(); ++b) {
       std::size_t q0, q1;
@@ -134,6 +131,7 @@ struct CpuBackend::Impl : System {
 
   void linearize(bool compute_scaling) {
     update_bases();
+    side_current = false;
     pool.parallel_for(nobs, [&](std::size_t k0, std::size_t k1) {
       for (std::size_t k = k0; k < k1; ++k) {
         const std::size_t i = static_cast<std::size_t>(o_img[k]);
@@ -177,10 +175,14 @@ struct CpuBackend::Impl : System {
           for (int a = 0; a < 6; ++a) jx[a] = 0;
         }
         if (has_depth && o_dw[k] != 0) linearize_depth_row(k, pmask, &dr[k], &dJp[6 * k], &dJx[3 * k], &dJc[2 * k]);
+        // The scale is known from the second linearization on: one pass over the
+        // Jacobian instead of two.
+        if (have_scaling && !compute_scaling) scale_observation(k);
       }
     });
     linearize_factors();
 
+    const bool scaled = have_scaling && !compute_scaling;  // done above
     if (compute_scaling) {
       // Ceres: scale = 1 / (1 + column norm), computed once from the first Jacobian.
       column_norms_and_gradient(false);
@@ -188,47 +190,50 @@ struct CpuBackend::Impl : System {
       for (std::size_t c = 0; c < ne; ++c) e_scale[c] = 1 / (1 + std::sqrt(diag_e[c]));
       have_scaling = true;
     }
-    if (have_scaling) {
+    if (have_scaling && !scaled) {
       pool.parallel_for(nobs, [&](std::size_t k0, std::size_t k1) {
-        for (std::size_t k = k0; k < k1; ++k) {
-          if (o_pose[k] >= 0) {
-            for (int c = 0; c < 6; ++c) {
-              Jp[12 * k + c] *= f_scale[o_pose[k] + c];
-              Jp[12 * k + 6 + c] *= f_scale[o_pose[k] + c];
-            }
-          }
-          if (o_intr[k] >= 0) {
-            double* jk = &Jk[2 * static_cast<std::size_t>(np) * k];
-            for (int c = 0; c < np; ++c) {
-              jk[c] *= f_scale[o_intr[k] + c];
-              jk[np + c] *= f_scale[o_intr[k] + c];
-            }
-          }
-          const int e = point_off[o_pt[k]];
-          if (e >= 0) {
-            for (int c = 0; c < 3; ++c) {
-              Jx[6 * k + c] *= e_scale[e + c];
-              Jx[6 * k + 3 + c] *= e_scale[e + c];
-            }
-          }
-          if (has_depth && o_dw[k] != 0) {
-            if (o_pose[k] >= 0)
-              for (int c = 0; c < 6; ++c) dJp[6 * k + c] *= f_scale[o_pose[k] + c];
-            if (e >= 0)
-              for (int c = 0; c < 3; ++c) dJx[3 * k + c] *= e_scale[e + c];
-            if (o_dep[k] >= 0)
-              for (int c = 0; c < 2; ++c) dJc[2 * k + c] *= f_scale[o_dep[k] + c];
-          }
-        }
+        for (std::size_t k = k0; k < k1; ++k) scale_observation(k);
       });
-      scale_factors();
     }
+    if (have_scaling) scale_factors();
     column_norms_and_gradient(true);
 
     double m = 0;
     for (std::size_t c = 0; c < nf; ++c) m = std::max(m, std::abs(g_f[c] / f_scale[c]));
     for (std::size_t c = 0; c < ne; ++c) m = std::max(m, std::abs(g_e[c] / e_scale[c]));
     gmax = m;
+  }
+
+  // Observation k's Jacobian columns times their scale.
+  void scale_observation(std::size_t k) {
+    if (o_pose[k] >= 0) {
+      for (int c = 0; c < 6; ++c) {
+        Jp[12 * k + c] *= f_scale[o_pose[k] + c];
+        Jp[12 * k + 6 + c] *= f_scale[o_pose[k] + c];
+      }
+    }
+    if (o_intr[k] >= 0) {
+      double* jk = &Jk[2 * static_cast<std::size_t>(np) * k];
+      for (int c = 0; c < np; ++c) {
+        jk[c] *= f_scale[o_intr[k] + c];
+        jk[np + c] *= f_scale[o_intr[k] + c];
+      }
+    }
+    const int e = point_off[o_pt[k]];
+    if (e >= 0) {
+      for (int c = 0; c < 3; ++c) {
+        Jx[6 * k + c] *= e_scale[e + c];
+        Jx[6 * k + 3 + c] *= e_scale[e + c];
+      }
+    }
+    if (has_depth && o_dw[k] != 0) {
+      if (o_pose[k] >= 0)
+        for (int c = 0; c < 6; ++c) dJp[6 * k + c] *= f_scale[o_pose[k] + c];
+      if (e >= 0)
+        for (int c = 0; c < 3; ++c) dJx[3 * k + c] *= e_scale[e + c];
+      if (o_dep[k] >= 0)
+        for (int c = 0; c < 2; ++c) dJc[2 * k + c] *= f_scale[o_dep[k] + c];
+    }
   }
 
   // The depth row's Jacobian block for a camera-side block kind, or nullptr when the
@@ -525,10 +530,6 @@ struct CpuBackend::Impl : System {
     }
   }
 
-  double dot(const std::vector<double>& a, const std::vector<double>& b) {
-    return pool.sum(a.size(), [&](std::size_t i) { return a[i] * b[i]; });
-  }
-
   // ---------------------------------------------------------------------------
 
   bool build_blocks(double radius) {
@@ -624,6 +625,7 @@ struct CpuBackend::Impl : System {
               }
             }
             for (int a = 0; a < n; ++a) P[a * n + a] += d2_f[fb.offset + a];
+            std::copy(P, P + n * n, &Sdiag[static_cast<std::size_t>(fb.pinv_offset)]);
             if (!spd_inverse(P, n)) ok = false;
             std::copy(P, P + n * n, &Pinv[static_cast<std::size_t>(fb.pinv_offset)]);
           }
@@ -631,55 +633,316 @@ struct CpuBackend::Impl : System {
     return ok;
   }
 
-  // Preconditioned conjugate gradients on S x = b, with Ceres's stopping test
-  // (Nash and Sofer: stop when i * (Q_i - Q_{i-1}) / Q_i < eta).
-  int pcg(const std::vector<double>& b, std::vector<double>& x, double eta, int min_it, int max_it, bool& ok) {
-    ok = true;
-    std::fill(x.begin(), x.end(), 0.0);
-    if (nf == 0) return 0;
-    const double norm_b = std::sqrt(dot(b, b));
-    if (norm_b == 0) return 0;
-    std::vector<double> res = b, z(nf), p(nf), q(nf), bpr(nf);
-    double rho_prev = 1, Q0 = 0;
-    int i = 1;
-    for (; i <= max_it; ++i) {
-      apply_preconditioner(res.data(), z.data());
-      const double rho = dot(res, z);
-      if (rho == 0) break;  // exact solution
-      if (!std::isfinite(rho)) {
-        ok = false;
-        break;
-      }
-      if (i == 1) {
-        p = z;
-      } else {
-        const double beta = rho / rho_prev;
-        if (!std::isfinite(beta) || beta == 0) {
-          ok = false;
-          break;
-        }
-        for (std::size_t c = 0; c < nf; ++c) p[c] = z[c] + beta * p[c];
-      }
-      apply_schur(p.data(), q.data());
-      const double pq = dot(p, q);
-      // As in Ceres: no more progress is possible; keep the solution so far.
-      if (!(pq > 0) || std::isinf(pq)) break;
-      const double alpha = rho / pq;
-      for (std::size_t c = 0; c < nf; ++c) x[c] += alpha * p[c];
-      if (i % kResidualResetPeriod == 0) {
-        apply_schur(x.data(), q.data());
-        for (std::size_t c = 0; c < nf; ++c) res[c] = b[c] - q[c];
-      } else {
-        for (std::size_t c = 0; c < nf; ++c) res[c] -= alpha * q[c];
-      }
-      for (std::size_t c = 0; c < nf; ++c) bpr[c] = b[c] + res[c];
-      const double Q1 = -dot(x, bpr);
-      const double zeta = i * (Q1 - Q0) / Q1;
-      if (zeta < eta && i >= min_it) break;
-      Q0 = Q1;
-      rho_prev = rho;
+  // ---------------------------------------------------------------------------
+  // The reduced camera system as a matrix.
+
+  // Which block forms the product of two: the one with fewer observations to read, so
+  // that a shared intrinsics block's row is not one thread's work.
+  bool owns(std::size_t a, std::size_t b) const {
+    const auto rank = [&](std::size_t x) {
+      const BlockKind k = fblocks[x].kind;
+      return k == BlockKind::Pose ? 0 : (k == BlockKind::Intrinsics ? 2 : 1);
+    };
+    return rank(a) != rank(b) ? rank(a) < rank(b) : a < b;
+  }
+
+  // Whether forming the matrix can pay, and after how many products; from the lengths
+  // of the points' tracks alone.
+  void plan_matrix(int max_it) {
+    double pairs = 0;
+    for (std::size_t j = 0; j < point_off.size(); ++j) {
+      if (point_off[j] < 0) continue;
+      const double n = static_cast<double>(pt_begin[j + 1] - pt_begin[j]);
+      pairs += n * n / 2;
     }
-    return std::min(i, max_it);
+    // Per pair, the products of the blocks it touches; per observation, those of two
+    // passes over its Jacobian.
+    const bool intr = std::any_of(intr_off.begin(), intr_off.end(), [](int o) { return o >= 0; });
+    const double width = 6 + (intr ? 2 * np : 0);
+    const double per_obs = 12 + (intr ? 2 * np : 0);
+    const double ratio = kPairCost * pairs * width / (static_cast<double>(std::max<std::size_t>(nobs, 1)) * per_obs);
+    formed = ratio < max_it ? Formed::Structure : Formed::Never;
+    form_after = std::max(1, static_cast<int>(ratio));
+    if (formed == Formed::Structure && !matrix_structure()) formed = Formed::Never;
+  }
+
+  // The blocks of the matrix; false when they would take more memory than the Jacobian.
+  bool matrix_structure() {
+    const std::size_t nb = fblocks.size();
+    block_at.assign(nf + 1, -1);
+    for (std::size_t b = 0; b < nb; ++b) block_at[static_cast<std::size_t>(fblocks[b].offset)] = static_cast<std::int32_t>(b);
+    const auto block_of = [&](int off) { return off < 0 ? -1 : block_at[static_cast<std::size_t>(off)]; };
+    const std::size_t n_img = pose_off.size();
+    pose_b.resize(n_img);
+    intr_b.resize(n_img);
+    depth_b.resize(n_img);
+    for (std::size_t i = 0; i < n_img; ++i) {
+      pose_b[i] = block_of(pose_off[i]);
+      intr_b[i] = block_of(intr_off[static_cast<std::size_t>(image_block[i])]);
+      depth_b[i] = has_depth ? block_of(depth_off[i]) : -1;
+    }
+    std::vector<std::vector<std::int32_t>> right(nb);
+    pool.parallel_for(
+        nb,
+        [&](std::size_t a0, std::size_t a1) {
+          std::vector<char> seen(nb, 0);
+          for (std::size_t A = a0; A < a1; ++A) {
+            auto& out = right[A];
+            const auto see = [&](std::int32_t b) {
+              if (b < 0 || seen[static_cast<std::size_t>(b)] || !owns(A, static_cast<std::size_t>(b))) return;
+              seen[static_cast<std::size_t>(b)] = 1;
+              out.push_back(b);
+            };
+            std::size_t q0, q1;
+            const std::vector<std::size_t>* list;
+            obs_range(fblocks[A], q0, q1, list);
+            std::int32_t last = -1;
+            for (std::size_t q = q0; q < q1; ++q) {
+              const std::size_t k = (*list)[q];
+              const std::int32_t j = o_pt[k];
+              const auto i = static_cast<std::size_t>(o_img[k]);
+              see(intr_b[i]);
+              see(depth_b[i]);
+              if (j == last || point_off[static_cast<std::size_t>(j)] < 0) continue;
+              last = j;
+              for (std::size_t kb = pt_begin[static_cast<std::size_t>(j)]; kb < pt_begin[static_cast<std::size_t>(j) + 1]; ++kb) {
+                const auto ib = static_cast<std::size_t>(o_img[kb]);
+                see(pose_b[ib]);
+                see(intr_b[ib]);
+                see(depth_b[ib]);
+              }
+            }
+            for (const FactorSet& fs : fsets)
+              for (std::size_t q = fs.begin[A]; q < fs.begin[A + 1]; ++q)
+                for (int slot = 0; slot < fs.nslots; ++slot)
+                  see(block_of(fs.off(static_cast<std::size_t>(fs.list[q][0]), slot)));
+            for (const std::int32_t b : out) seen[static_cast<std::size_t>(b)] = 0;
+          }
+        },
+        1);
+    std::vector<std::vector<std::int32_t>> cols(nb);
+    std::size_t values = pinv_size;
+    for (std::size_t A = 0; A < nb; ++A) {
+      cols[A].push_back(static_cast<std::int32_t>(A));
+      for (const std::int32_t b : right[A]) {
+        cols[A].push_back(b);
+        cols[static_cast<std::size_t>(b)].push_back(static_cast<std::int32_t>(A));
+        values += 2 * static_cast<std::size_t>(fblocks[A].size * fblocks[static_cast<std::size_t>(b)].size);
+      }
+    }
+    if (values > std::max(r.size() + Jp.size() + Jx.size() + Jk.size(), std::size_t{1} << 16)) return false;
+    std::vector<BlockMatrix::Block> blocks;
+    for (const FBlock& fb : fblocks) blocks.push_back({fb.offset, fb.size});
+    S.set_structure(std::move(blocks), cols);
+    owned.assign(nb, {});
+    for (std::size_t A = 0; A < nb; ++A)
+      for (const std::int32_t b : right[A])
+        owned[A].push_back({b, S.find(A, b), S.find(static_cast<std::size_t>(b), static_cast<std::int32_t>(A))});
+    side_begin.assign(point_off.size() + 1, 0);
+    side_block.clear();
+    for (std::size_t j = 0; j < point_off.size(); ++j) {
+      for (std::size_t k = pt_begin[j]; k < pt_begin[j + 1] && point_off[j] >= 0; ++k) {
+        const auto i = static_cast<std::size_t>(o_img[k]);
+        for (const std::int32_t b : {intr_b[i], has_depth && o_dw[k] != 0 ? depth_b[i] : -1}) {
+          const auto first = side_block.begin() + static_cast<std::ptrdiff_t>(side_begin[j]);
+          if (b >= 0 && std::find(first, side_block.end(), b) == side_block.end()) side_block.push_back(b);
+        }
+      }
+      side_begin[j + 1] = side_block.size();
+    }
+    side_E.assign(3 * kMaxParams * side_block.size(), 0.0);
+    side_current = false;
+    return true;
+  }
+
+  // The points' sums over their intrinsics and depth blocks (side_E).
+  void sum_sides() {
+    pool.parallel_for(point_off.size(), [&](std::size_t j0, std::size_t j1) {
+      for (std::size_t j = j0; j < j1; ++j) {
+        for (std::size_t s = side_begin[j]; s < side_begin[j + 1]; ++s) {
+          double* E = &side_E[3 * kMaxParams * s];
+          const FBlock& fb = fblocks[static_cast<std::size_t>(side_block[s])];
+          const int n = fb.size;
+          std::fill_n(E, 3 * n, 0.0);
+          for (std::size_t k = pt_begin[j]; k < pt_begin[j + 1]; ++k) {
+            const auto i = static_cast<std::size_t>(o_img[k]);
+            if (fb.kind == BlockKind::Intrinsics) {
+              if (intr_b[i] != side_block[s]) continue;
+              const double *J = &Jk[2 * static_cast<std::size_t>(np) * k], *X = &Jx[6 * k];
+              for (int a = 0; a < n; ++a)
+                for (int c = 0; c < 3; ++c) E[3 * a + c] += J[a] * X[c] + J[n + a] * X[3 + c];
+            } else if (depth_b[i] == side_block[s] && o_dw[k] != 0) {
+              for (int a = 0; a < n; ++a)
+                for (int c = 0; c < 3; ++c) E[3 * a + c] += dJc[2 * k + static_cast<std::size_t>(a)] * dJx[3 * k + static_cast<std::size_t>(c)];
+            }
+          }
+        }
+      }
+    });
+    side_current = true;
+  }
+
+  // T -= g J for one residual row: T is block row A's (NA rows, a column per column of
+  // J), g its NA values.
+  template <int NA>
+  static void subtract_row(double* T, const double* g, const double* J, int n) {
+    for (int c = 0; c < n; ++c, T += NA) {
+      const double v = J[c];
+      for (int a = 0; a < NA; ++a) T[a] -= g[a] * v;
+    }
+  }
+  // And T += g J.
+  template <int NA>
+  static void add_row(double* T, const double* g, const double* J, int n) {
+    for (int c = 0; c < n; ++c, T += NA) {
+      const double v = J[c];
+      for (int a = 0; a < NA; ++a) T[a] += g[a] * v;
+    }
+  }
+
+  // The values of the matrix, from this step's point blocks and diagonal blocks
+  // (build_blocks). One task forms a block with everything it owns, taking its
+  // observations in order: the sums do not depend on the threads.
+  void form_matrix() {
+    if (!side_current && !side_block.empty()) sum_sides();
+    pool.parallel_for(
+        fblocks.size(),
+        [&](std::size_t a0, std::size_t a1) {
+          std::vector<double*> to(fblocks.size(), nullptr);
+          for (std::size_t A = a0; A < a1; ++A) {
+            switch (fblocks[A].size) {
+              case 1: form_row<1>(A, to); break;
+              case 2: form_row<2>(A, to); break;
+              case 3: form_row<3>(A, to); break;
+              case 4: form_row<4>(A, to); break;
+              case 5: form_row<5>(A, to); break;
+              case 6: form_row<6>(A, to); break;
+              case 7: form_row<7>(A, to); break;
+              default: form_row<8>(A, to); break;
+            }
+          }
+        },
+        1);
+  }
+
+  // `to`: per block, where this row's products with it go; null for every other block,
+  // on entry and on return.
+  template <int NA>
+  void form_row(std::size_t A, std::vector<double*>& to) {
+    const FBlock& fb = fblocks[A];
+    double* diag = &S.vals[S.find(A, static_cast<std::int32_t>(A))];
+    std::copy_n(&Sdiag[static_cast<std::size_t>(fb.pinv_offset)], NA * NA, diag);  // symmetric
+    for (const Owned& o : owned[A]) {
+      to[static_cast<std::size_t>(o.b)] = &S.vals[o.at];
+      std::fill_n(&S.vals[o.at], NA * fblocks[static_cast<std::size_t>(o.b)].size, 0.0);
+    }
+    const auto target = [&](std::int32_t b) { return b < 0 ? nullptr : to[static_cast<std::size_t>(b)]; };
+    const auto unp = static_cast<std::size_t>(np);
+
+    std::size_t q0, q1;
+    const std::vector<std::size_t>* list;
+    obs_range(fb, q0, q1, list);
+    if (fb.kind == BlockKind::Intrinsics && owned[A].empty()) q1 = q0;  // its products are the others'
+    for (std::size_t q = q0; q < q1;) {
+      // The block's observations of one point: E = sum of J^T J_x, NA x 3 by columns.
+      const auto j = static_cast<std::size_t>(o_pt[(*list)[q]]);
+      double E[3][NA] = {};
+      for (; q < q1 && static_cast<std::size_t>(o_pt[(*list)[q]]) == j; ++q) {
+        const std::size_t k = (*list)[q];
+        const auto i = static_cast<std::size_t>(o_img[k]);
+        if (fb.kind != BlockKind::Depth) {
+          const double* J = fb.kind == BlockKind::Pose ? &Jp[12 * k] : &Jk[2 * unp * k];
+          for (int c = 0; c < 3; ++c)
+            for (int a = 0; a < NA; ++a) E[c][a] += J[a] * Jx[6 * k + c] + J[NA + a] * Jx[6 * k + 3 + c];
+          // The observation's own term with its intrinsics.
+          if (fb.kind == BlockKind::Pose) {
+            if (double* T = target(intr_b[i])) {
+              add_row<NA>(T, J, &Jk[2 * unp * k], np);
+              add_row<NA>(T, J + NA, &Jk[2 * unp * k + unp], np);
+            }
+          }
+        }
+        if (const double* Jd = depth_row(fb.kind, k)) {
+          for (int c = 0; c < 3; ++c)
+            for (int a = 0; a < NA; ++a) E[c][a] += Jd[a] * dJx[3 * k + c];
+          if (fb.kind == BlockKind::Pose)
+            if (double* T = target(depth_b[i])) add_row<NA>(T, Jd, &dJc[2 * k], 2);
+        }
+      }
+      if (point_off[j] < 0) continue;
+      const double* Ci = &Cinv[9 * j];
+      double G[3][NA];  // E C^-1
+      for (int c = 0; c < 3; ++c)
+        for (int a = 0; a < NA; ++a) G[c][a] = E[0][a] * Ci[c] + E[1][a] * Ci[3 + c] + E[2][a] * Ci[6 + c];
+      // The poses that see the point after this one: S_AB -= (G J_x^T) J_B, row by row.
+      if (fb.kind == BlockKind::Pose) {
+        for (std::size_t k = (*list)[q - 1] + 1; k < pt_begin[j + 1]; ++k) {
+          double* T = target(pose_b[static_cast<std::size_t>(o_img[k])]);
+          if (T == nullptr) continue;
+          const auto subtract = [&](const double* X, const double* J) {
+            double g[NA];
+            for (int a = 0; a < NA; ++a) g[a] = G[0][a] * X[0] + G[1][a] * X[1] + G[2][a] * X[2];
+            subtract_row<NA>(T, g, J, 6);
+          };
+          subtract(&Jx[6 * k], &Jp[12 * k]);
+          subtract(&Jx[6 * k + 3], &Jp[12 * k + 6]);
+          if (has_depth && o_dw[k] != 0) subtract(&dJx[3 * k], &dJp[6 * k]);
+        }
+      }
+      // The point's intrinsics and depth blocks: S_AB -= G E_B^T.
+      for (std::size_t s = side_begin[j]; s < side_begin[j + 1]; ++s) {
+        double* T = target(side_block[s]);
+        if (T == nullptr) continue;
+        const double* Eb = &side_E[3 * kMaxParams * s];
+        for (int c = 0; c < fblocks[static_cast<std::size_t>(side_block[s])].size; ++c, T += NA, Eb += 3)
+          for (int a = 0; a < NA; ++a) T[a] -= G[0][a] * Eb[0] + G[1][a] * Eb[1] + G[2][a] * Eb[2];
+      }
+    }
+
+    for (const FactorSet& fs : fsets) {
+      for (std::size_t qf = fs.begin[A]; qf < fs.begin[A + 1]; ++qf) {
+        const auto [f, sa] = fs.list[qf];
+        const double* J = fs.Jf(static_cast<std::size_t>(f));
+        for (int sb = 0; sb < fs.nslots; ++sb) {
+          const int off = fs.off(static_cast<std::size_t>(f), sb);
+          if (off < 0 || sb == sa) continue;
+          const std::int32_t b = block_at[static_cast<std::size_t>(off)];
+          double* T = static_cast<std::size_t>(b) == A ? diag : target(b);
+          if (T == nullptr) continue;
+          for (int row = 0; row < fs.rows; ++row)
+            add_row<NA>(T, J + row * fs.cols + fs.slot_base[sa], J + row * fs.cols + fs.slot_base[sb], fs.slot_size[sb]);
+        }
+      }
+    }
+
+    for (const Owned& o : owned[A]) {
+      const int n = fblocks[static_cast<std::size_t>(o.b)].size;
+      const double* T = &S.vals[o.at];
+      double* M = &S.vals[o.mirror];
+      for (int c = 0; c < n; ++c)
+        for (int a = 0; a < NA; ++a) M[a * n + c] = T[c * NA + a];
+      to[static_cast<std::size_t>(o.b)] = nullptr;
+    }
+  }
+
+  // Conjugate gradients on S x = b, with the matrix from the iteration on where it pays.
+  int solve_reduced(const std::vector<double>& b, double eta, int min_it, int max_it, bool& ok) {
+    if (formed == Formed::Undecided) plan_matrix(max_it);
+    bool have = false;
+    const auto form = [&] {
+      form_matrix();
+      have = true;
+    };
+    if (formed == Formed::Structure && last_iterations > form_after) form();
+    last_iterations = pcg(
+        b, dx_f, eta, min_it, max_it, ok,
+        [&](const double* x, double* y, int i) {
+          if (formed == Formed::Structure && !have && i > form_after) form();
+          if (have) S.times(pool, x, y);
+          else apply_schur(x, y);
+        },
+        [&](const double* x, double* y) { apply_preconditioner(x, y); });
+    return last_iterations;
   }
 
   StepResult compute_step(double radius, double eta, int min_it, int max_it) {
@@ -712,7 +975,7 @@ struct CpuBackend::Impl : System {
     for (std::size_t c = 0; c < nf; ++c) b[c] -= g_f[c];
 
     bool ok = true;
-    out.linear_iterations = pcg(b, dx_f, eta, min_it, max_it, ok);
+    out.linear_iterations = solve_reduced(b, eta, min_it, max_it, ok);
     if (!ok) return out;
 
     // Back substitution: dx_e = -C^-1 (g_e + J_e^T J_f dx_f).
@@ -884,7 +1147,7 @@ struct CpuBackend::Impl : System {
     std::fill(e_scale.begin(), e_scale.end(), 1.0);
     linearize(false);
     const std::size_t n = nf;
-    std::vector<double> S(n * n, 0.0);
+    std::vector<double> Sd(n * n, 0.0);
     // Point blocks C_j = J_e^T J_e (undamped) and their inverses.
     // A free point seen from fewer than two images absorbs its observations entirely:
     // it is left out, which is the limit of marginalising it.
@@ -925,7 +1188,7 @@ struct CpuBackend::Impl : System {
               for (int c2 = 0; c2 < o.size[b2]; ++c2) {
                 double v = 0;
                 for (int row = 0; row < o.rows; ++row) v += o.J[b1][row * o.size[b1] + c1] * o.J[b2][row * o.size[b2] + c2];
-                S[col * n + static_cast<std::size_t>(o.off[b2] + c2)] += v;
+                Sd[col * n + static_cast<std::size_t>(o.off[b2] + c2)] += v;
               }
             }
             if (eliminate) {
@@ -943,7 +1206,7 @@ struct CpuBackend::Impl : System {
         double w[3];
         for (int a = 0; a < 3; ++a) w[a] = Ci[3 * a] * e1[0] + Ci[3 * a + 1] * e1[1] + Ci[3 * a + 2] * e1[2];
         for (const auto& [c2, e2] : E)
-          S[static_cast<std::size_t>(c1) * n + static_cast<std::size_t>(c2)] -= w[0] * e2[0] + w[1] * e2[1] + w[2] * e2[2];
+          Sd[static_cast<std::size_t>(c1) * n + static_cast<std::size_t>(c2)] -= w[0] * e2[0] + w[1] * e2[1] + w[2] * e2[2];
       }
     }
     for (const FactorSet& fs : fsets) {
@@ -958,7 +1221,7 @@ struct CpuBackend::Impl : System {
                 double v = 0;
                 for (int row = 0; row < fs.rows; ++row)
                   v += J[row * fs.cols + fs.slot_base[s1] + c1] * J[row * fs.cols + fs.slot_base[s2] + c2];
-                S[static_cast<std::size_t>(fs.off(f, s1) + c1) * n + static_cast<std::size_t>(fs.off(f, s2) + c2)] += v;
+                Sd[static_cast<std::size_t>(fs.off(f, s1) + c1) * n + static_cast<std::size_t>(fs.off(f, s2) + c2)] += v;
               }
           }
         }
@@ -968,11 +1231,11 @@ struct CpuBackend::Impl : System {
     const std::vector<char> free = free_columns();
     for (std::size_t c = 0; c < n; ++c) {
       if (free[c]) continue;
-      for (std::size_t a = 0; a < n; ++a) S[c * n + a] = S[a * n + c] = 0;
-      S[c * n + c] = 1;
+      for (std::size_t a = 0; a < n; ++a) Sd[c * n + a] = Sd[a * n + c] = 0;
+      Sd[c * n + c] = 1;
     }
     std::size_t failed = 0;
-    if (n > 0 && !dense_spd_inverse(S, n, &failed)) {
+    if (n > 0 && !dense_spd_inverse(Sd, n, &failed)) {
       std::string what = "unknown " + std::to_string(failed);
       for (const FBlock& fb : fblocks) {
         if (static_cast<int>(failed) < fb.offset || static_cast<int>(failed) >= fb.offset + fb.size) continue;
@@ -989,7 +1252,7 @@ struct CpuBackend::Impl : System {
     }
     for (std::size_t c = 0; c < n; ++c) {
       if (free[c]) continue;
-      for (std::size_t a = 0; a < n; ++a) S[c * n + a] = S[a * n + c] = 0;
+      for (std::size_t a = 0; a < n; ++a) Sd[c * n + a] = Sd[a * n + c] = 0;
     }
     // Poses.
     const std::size_t n_img = pose_off.size();
@@ -1000,7 +1263,7 @@ struct CpuBackend::Impl : System {
       double* P = &pose_cov[36 * i];
       for (int a = 0; a < 6; ++a)
         for (int b = 0; b < 6; ++b)
-          P[6 * a + b] = S[static_cast<std::size_t>(o + a) * n + static_cast<std::size_t>(o + b)];
+          P[6 * a + b] = Sd[static_cast<std::size_t>(o + a) * n + static_cast<std::size_t>(o + b)];
       // A pose whose heading the gauge holds (D83) has its rotation in the basis B of
       // heading_basis, dtheta = B delta; back to the pose tangent: P <- T P T^T with
       // T = diag(B, I). Its rotation block is then singular along the vertical.
@@ -1041,7 +1304,7 @@ struct CpuBackend::Impl : System {
       double M[9] = {};
       for (const auto& [c1, e1] : E)
         for (const auto& [c2, e2] : E) {
-          const double s = S[static_cast<std::size_t>(c1) * n + static_cast<std::size_t>(c2)];
+          const double s = Sd[static_cast<std::size_t>(c1) * n + static_cast<std::size_t>(c2)];
           for (int a = 0; a < 3; ++a)
             for (int b = 0; b < 3; ++b) M[3 * a + b] += e1[static_cast<std::size_t>(a)] * s * e2[static_cast<std::size_t>(b)];
         }

@@ -115,3 +115,15 @@ jba_gpu_sparse_check(auto_sparse pinhole "--linear-solver auto --expect-solver s
 jba_gpu_sparse_check(auto_factorization_oom pinhole "--linear-solver auto --fail-factorization-oom --expect-solver iterative_schur")
 jba_gpu_sparse_check(auto_setup_oom pinhole "--linear-solver auto --fail-direct-setup --expect-solver iterative_schur")
 jba_gpu_sparse_check(sparse_setup_oom pinhole "--linear-solver sparse_schur --fail-direct-setup --expect-error")
+
+# iterative_schur with the reduced camera matrix formed on the device (D174): every kind
+# of camera-side block takes part, and a step whose matrix is refused, once or always,
+# takes the implicit product.
+jba_gpu_matrix_check(matrix_groups intrinsics_group_two_groups "--expect-matrix")
+jba_gpu_matrix_check(matrix_split shared_intrinsics_split "--expect-matrix")
+jba_gpu_matrix_check(matrix_depth split_depth "--expect-matrix")
+jba_gpu_matrix_check(matrix_lines lines_dof3_free_opencv "--expect-matrix")
+jba_gpu_matrix_check(matrix_similarity relative_and_similarity "--expect-matrix")
+jba_gpu_matrix_check(matrix_pose_graph pose_graph "--expect-matrix")
+jba_gpu_matrix_check(matrix_refused_once intrinsics_group_two_groups "--expect-matrix --reject-matrices 1")
+jba_gpu_matrix_check(matrix_refused intrinsics_group_two_groups "--reject-matrices 1000")

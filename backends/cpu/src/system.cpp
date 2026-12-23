@@ -185,28 +185,42 @@ System::System(const Problem& p, const SolverOptions& o, const Gauge& gauge)
 
   // Observations in point-major order.
   nobs = p.num_observations();
+  const auto before = [&](std::size_t a, std::size_t b) {
+    return p.obs_point[a] != p.obs_point[b] ? p.obs_point[a] < p.obs_point[b] : p.obs_image[a] < p.obs_image[b];
+  };
   std::vector<std::size_t> order(nobs);
   std::iota(order.begin(), order.end(), std::size_t(0));
-  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-    if (p.obs_point[a] != p.obs_point[b]) return p.obs_point[a] < p.obs_point[b];
-    return p.obs_image[a] < p.obs_image[b];
-  });
+  if (!std::is_sorted(order.begin(), order.end(), before)) {
+    // By image, then by point, each keeping the order it finds: the two keys' stable
+    // sort without comparisons.
+    const auto counting_sort = [&](const std::vector<std::int32_t>& key, std::size_t n_keys) {
+      std::vector<std::size_t> at(n_keys + 1, 0), next(nobs);
+      for (const auto k : key) ++at[static_cast<std::size_t>(k) + 1];
+      std::partial_sum(at.begin(), at.end(), at.begin());
+      for (const std::size_t k : order) next[at[static_cast<std::size_t>(key[k])]++] = k;
+      order.swap(next);
+    };
+    counting_sort(p.obs_image, n_img);
+    counting_sort(p.obs_point, n_pts);
+  }
   o_img.resize(nobs);
   o_pt.resize(nobs);
   o_xy.resize(2 * nobs);
   o_w.resize(nobs);
   o_pose.resize(nobs);
   o_intr.resize(nobs);
-  for (std::size_t k = 0; k < nobs; ++k) {
-    const std::size_t s = order[k];
-    o_img[k] = p.obs_image[s];
-    o_pt[k] = p.obs_point[s];
-    o_xy[2 * k] = p.obs_xy[2 * s];
-    o_xy[2 * k + 1] = p.obs_xy[2 * s + 1];
-    o_w[k] = p.obs_sigma.empty() ? 1.0 : 1.0 / p.obs_sigma[s];
-    o_pose[k] = pose_off[o_img[k]];
-    o_intr[k] = intr_off[image_block[o_img[k]]];
-  }
+  pool.parallel_for(nobs, [&](std::size_t k0, std::size_t k1) {
+    for (std::size_t k = k0; k < k1; ++k) {
+      const std::size_t s = order[k];
+      o_img[k] = p.obs_image[s];
+      o_pt[k] = p.obs_point[s];
+      o_xy[2 * k] = p.obs_xy[2 * s];
+      o_xy[2 * k + 1] = p.obs_xy[2 * s + 1];
+      o_w[k] = p.obs_sigma.empty() ? 1.0 : 1.0 / p.obs_sigma[s];
+      o_pose[k] = pose_off[o_img[k]];
+      o_intr[k] = intr_off[image_block[o_img[k]]];
+    }
+  });
   if (has_depth) {
     o_d.assign(nobs, 0);
     o_dw.assign(nobs, 0);

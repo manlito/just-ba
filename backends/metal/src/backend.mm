@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <Accelerate/Accelerate.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -172,11 +174,26 @@ class MetalDevice final : public gpu::Device {
 
   std::string name() const override { return "metal"; }
 
+  // A zeroed buffer is fresh pages from the system, which are zero: writing the zeros
+  // took a third of a large problem's set-up (D173).
   Buffer alloc(std::size_t bytes, const void* init, bool) override {
-    id<MTLBuffer> b = [lib_.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = nil;
+    if (init != nullptr) {
+      b = [lib_.device newBufferWithBytes:init length:bytes options:MTLResourceStorageModeShared];
+    } else {
+      const std::size_t page = static_cast<std::size_t>(getpagesize()), length = (bytes + page - 1) / page * page;
+      void* m = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+      if (m != MAP_FAILED) {
+        b = [lib_.device newBufferWithBytesNoCopy:m
+                                           length:length
+                                          options:MTLResourceStorageModeShared
+                                      deallocator:^(void* p, NSUInteger n) {
+                                        munmap(p, n);
+                                      }];
+        if (b == nil) munmap(m, length);
+      }
+    }
     if (b == nil) throw gpu::DoesNotFit("metal: buffer allocation failed (" + std::to_string(bytes) + " bytes)");
-    if (init != nullptr) std::memcpy(b.contents, init, bytes);
-    else std::memset(b.contents, 0, bytes);
     resources_.push_back(b);
     return {b.contents, b.gpuAddress, bytes};
   }
@@ -188,6 +205,13 @@ class MetalDevice final : public gpu::Device {
     return limit > used ? static_cast<std::size_t>(limit - used) : 0;
   }
 
+  bool alloc_in_place(std::size_t bytes, Buffer* b, void** values) override {
+    *b = alloc(bytes, nullptr, true);
+    *values = b->host;
+    return true;
+  }
+  bool linearize_scales() const override { return true; }
+  bool forms_matrix() const override { return true; }
   void to_device(const Buffer&) override {}
   void to_host(const Buffer&) override {}
 

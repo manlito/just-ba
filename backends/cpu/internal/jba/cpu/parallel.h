@@ -4,16 +4,39 @@
 // - parallel_for splits [0, n) into ranges; callers write disjoint outputs.
 // - sum() adds fixed-size blocks, then adds the block sums in order, so the result
 //   is the same for any thread count.
+//
+// The conjugate gradients loop hands out thousands of loops of tens of microseconds,
+// so ranges are claimed without a lock, and a thread out of work watches for the next
+// loop for a short while (kSpin) before it sleeps (D172).
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace jba::cpu {
+
+inline void cpu_relax() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  __yield();
+#elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ __volatile__("isb");
+#endif
+}
 
 class ThreadPool {
  public:
@@ -23,12 +46,8 @@ class ThreadPool {
     size_ = threads;
   }
   ~ThreadPool() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_ = true;
-      ++generation_;
-    }
-    wake_.notify_all();
+    stop_ = true;
+    publish(0);
     for (auto& w : workers_) w.join();
   }
   ThreadPool(const ThreadPool&) = delete;
@@ -48,21 +67,21 @@ class ThreadPool {
     }
     const std::size_t step = (n + chunks - 1) / chunks;
     chunks = (n + step - 1) / step;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      fn_ = &fn;
-      n_ = n;
-      step_ = step;
-      chunks_ = chunks;
-      next_ = 0;
-      done_ = 0;
-      ++generation_;
-    }
-    wake_.notify_all();
+    // No thread reads these now: every chunk of the last loop is done, and only a
+    // thread holding a chunk reads them.
+    fn_ = &fn;
+    n_ = n;
+    step_ = step;
+    chunks_ = static_cast<std::uint32_t>(chunks);
+    done_.store(0, std::memory_order_relaxed);
+    publish(chunks_);
     run_chunks();
+    const auto all_done = [&] { return done_.load() == chunks_; };
+    if (spin_until(all_done)) return;
     std::unique_lock<std::mutex> lock(mutex_);
-    finished_.wait(lock, [&] { return done_ == chunks_; });
-    fn_ = nullptr;
+    caller_sleeps_ = true;
+    finished_.wait(lock, all_done);
+    caller_sleeps_ = false;
   }
 
   // Deterministic sum of f(i) for i in [0, n).
@@ -88,46 +107,83 @@ class ThreadPool {
   }
 
  private:
+  static constexpr std::chrono::microseconds kSpin{50};
+
+  // Watches for `ready` for at most kSpin.
+  template <typename Ready>
+  static bool spin_until(const Ready& ready) {
+    if (ready()) return true;
+    const auto end = std::chrono::steady_clock::now() + kSpin;
+    do {
+      for (int i = 0; i < 16; ++i) {
+        cpu_relax();
+        if (ready()) return true;
+      }
+    } while (std::chrono::steady_clock::now() < end);
+    return false;
+  }
+
+  static std::uint32_t loop_of(std::uint64_t ticket) { return static_cast<std::uint32_t>(ticket >> 32); }
+
+  // Starts loop number loop_of(ticket_) + 1 with `chunks` chunks to claim.
+  void publish(std::uint32_t chunks) {
+    const std::uint64_t next = std::uint64_t{loop_of(ticket_.load(std::memory_order_relaxed)) + 1u} << 32;
+    ticket_.store(next | chunks);
+    // Either a worker going to sleep has counted itself in sleepers_ before this load,
+    // or it sees the new ticket before it sleeps (both sequentially consistent).
+    if (sleepers_.load() == 0) return;
+    { std::lock_guard<std::mutex> lock(mutex_); }
+    wake_.notify_all();
+  }
+
+  // Claims chunks until none is left. The number of the loop and its unclaimed chunks
+  // are one word, so a claim is always of the current loop, and holding one keeps the
+  // loop from ending.
   void run_chunks() {
+    std::uint64_t t = ticket_.load();
     for (;;) {
-      std::size_t c;
-      const std::function<void(std::size_t, std::size_t)>* fn;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (fn_ == nullptr || next_ >= chunks_) return;
-        c = next_++;
-        fn = fn_;
+      if (static_cast<std::uint32_t>(t) == 0) return;
+      if (!ticket_.compare_exchange_weak(t, t - 1)) continue;
+      const std::size_t begin = std::size_t{chunks_ - static_cast<std::uint32_t>(t)} * step_;
+      const std::uint32_t chunks = chunks_;
+      (*fn_)(begin, std::min(n_, begin + step_));
+      if (done_.fetch_add(1) + 1 == chunks && caller_sleeps_.load()) {
+        { std::lock_guard<std::mutex> lock(mutex_); }
+        finished_.notify_all();
       }
-      const std::size_t begin = c * step_;
-      (*fn)(begin, std::min(n_, begin + step_));
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (++done_ == chunks_) finished_.notify_all();
-      }
+      t = ticket_.load();
     }
   }
 
   void work() {
-    std::size_t seen = 0;
+    std::uint32_t seen = 0;
+    const auto changed = [&] { return loop_of(ticket_.load()) != seen; };
     for (;;) {
-      {
+      if (!spin_until(changed)) {
         std::unique_lock<std::mutex> lock(mutex_);
-        wake_.wait(lock, [&] { return generation_ != seen; });
-        seen = generation_;
-        if (stop_) return;
+        ++sleepers_;
+        wake_.wait(lock, changed);
+        --sleepers_;
       }
+      seen = loop_of(ticket_.load());
+      if (stop_.load()) return;
       run_chunks();
     }
   }
 
   std::vector<std::thread> workers_;
   int size_ = 1;
+  // The current loop, written by the caller before it publishes the ticket.
+  const std::function<void(std::size_t, std::size_t)>* fn_ = nullptr;
+  std::size_t n_ = 0, step_ = 0;
+  std::uint32_t chunks_ = 0;
+  // Loop number in the high half, unclaimed chunks in the low half.
+  alignas(64) std::atomic<std::uint64_t> ticket_{0};
+  alignas(64) std::atomic<std::uint32_t> done_{0};
+  std::atomic<bool> caller_sleeps_{false}, stop_{false};
+  std::atomic<int> sleepers_{0};
   std::mutex mutex_;
   std::condition_variable wake_, finished_;
-  const std::function<void(std::size_t, std::size_t)>* fn_ = nullptr;
-  std::size_t n_ = 0, step_ = 0, chunks_ = 0, next_ = 0, done_ = 0;
-  std::size_t generation_ = 0;
-  bool stop_ = false;
 };
 
 }  // namespace jba::cpu

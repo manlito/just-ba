@@ -74,6 +74,20 @@ fn linearize_$MODEL_body(gid: u32, group: u32, lid: u32) {
   if (ldi(a.point_off + j) < 0) {
     for (var c = 0u; c < 6u; c++) { jx[c] = 0.0; }
   }
+  if (op.mode == 1) {  // the known column scale (solver.inc's JBA_LINEARIZE_SCALE)
+    let po = ldi(a.o_pose + k);
+    let io = ldi(a.o_intr + k);
+    let e = ldi(a.point_off + j);
+    if (po >= 0) {
+      for (var c = 0u; c < 12u; c++) { jp[c] *= ld(a.f_scale + u32(po) + c % 6u); }
+    }
+    if (io >= 0 && a.has_intr != 0) {
+      for (var c = 0u; c < 2u * NP; c++) { jk[c] *= ld(a.f_scale + u32(io) + c % NP); }
+    }
+    if (e >= 0) {
+      for (var c = 0u; c < 6u; c++) { jx[c] *= ld(a.e_scale + u32(e) + c % 3u); }
+    }
+  }
   st(a.r + 2u * k, r[0]);
   st(a.r + 2u * k + 1u, r[1]);
   for (var c = 0u; c < 12u; c++) { st(a.Jp + 12u * k + c, jp[c]); }

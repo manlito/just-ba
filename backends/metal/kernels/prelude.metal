@@ -15,6 +15,8 @@ using namespace metal;
 #define JBA_BARRIER() threadgroup_barrier(mem_flags::mem_threadgroup)
 #define JBA_SET_BAD(s) atomic_store_explicit(&(s).bad, 1, memory_order_relaxed)
 #define JBA_GET_BAD(s) atomic_load_explicit(&(s).bad, memory_order_relaxed)
+#define JBA_ALL_TILE_SHAPES
+#define JBA_LINEARIZE_SCALES
 
 // Every kernel binds Args at buffer 0, State at 1 and Op at 2; the host sets all three
 // for every dispatch.

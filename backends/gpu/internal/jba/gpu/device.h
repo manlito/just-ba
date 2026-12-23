@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -114,6 +115,18 @@ class Device {
   // host-visible buffer has a host side the host may read and write (with to_device /
   // to_host). Throws DoesNotFit when the memory is not there.
   virtual Buffer alloc(std::size_t bytes, const void* init, bool host_visible) = 0;
+  // A buffer whose initial values the host writes, all of them, at *values before the
+  // next bind(): set-up then builds its lists in place instead of copying them. False,
+  // with nothing allocated, where they must come with alloc().
+  virtual bool alloc_in_place(std::size_t /*bytes*/, Buffer* /*b*/, void** /*values*/) { return false; }
+  // Whether the linearize kernels scale the Jacobian's columns themselves (Op::mode 1),
+  // so that a linearization after the first needs no scale_observations and is one
+  // batch of dispatches (D173).
+  virtual bool linearize_scales() const { return false; }
+  // Whether iterative_schur may form the reduced camera matrix on the device and run
+  // its conjugate gradients on the host (D174). bind() must then take a second call,
+  // after further alloc()s, that keeps every buffer's contents.
+  virtual bool forms_matrix() const { return false; }
   // Device memory still free for this process's allocations, as far as it is known.
   virtual std::size_t free_memory() const { return std::numeric_limits<std::size_t>::max(); }
   // Host side to device after the host wrote it, and back before the host reads it.
@@ -122,7 +135,8 @@ class Device {
   virtual void to_device(const Buffer& b) = 0;
   virtual void to_host(const Buffer& b) = 0;
 
-  // The argument structure and the state every dispatch sees; once, after setup.
+  // The argument structure and the state every dispatch sees; after setup, and again
+  // where forms_matrix() says so.
   virtual void bind(const Args& args, const Buffer& state) = 0;
 
   // A batch of dispatches, run in order; finish() waits for it and brings the state
@@ -133,6 +147,11 @@ class Device {
   // `groups` groups of `threads` threads each.
   virtual void dispatch_groups(Kernel k, std::size_t groups, std::size_t threads, const Op& op) = 0;
   virtual void finish() = 0;
+  // finish(), and these buffers to the host: one wait where the device can.
+  virtual void finish_and_read(std::initializer_list<const Buffer*> buffers) {
+    finish();
+    for (const Buffer* b : buffers) to_host(*b);
+  }
 
   // Runs f with whatever per-call scope the device needs (an autorelease pool on Metal).
   virtual void scoped(const std::function<void()>& f) { f(); }

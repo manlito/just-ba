@@ -125,6 +125,9 @@ never formed. Each iteration applies it as a sequence of block products. Precond
 block-Jacobi on the camera blocks to start, with a stronger option later.
 - Needs no vendor solver at all. Works on every backend, including the browser.
 - Lowest memory.
+- As built, a solve that takes many iterations forms the matrix after all and runs the
+  same conjugate gradients on it: on the CPU (D172), and on Metal and WebGPU, where
+  the device forms it and the host iterates in double (D174). CUDA never does.
 - Built first, because it needs nothing external. Whether it or strategy B is the
   default in the main size range is decided by the benchmark (see the size analysis
   below).

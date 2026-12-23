@@ -101,6 +101,18 @@ if(_gpu_backends)
       set_tests_properties(${be}_${name} PROPERTIES FIXTURES_REQUIRED gpu_${case} LABELS gpu SKIP_RETURN_CODE 77)
     endforeach()
   endfunction()
+  # A check of iterative_schur with its matrix formed (D174), on an existing case's
+  # file, for the backends that form it: <backend>_<name>.
+  function(jba_gpu_matrix_check name case check)
+    separate_arguments(check_list UNIX_COMMAND "${check}")
+    foreach(be IN LISTS _gpu_backends)
+      if(NOT be STREQUAL "cuda")
+        add_test(NAME ${be}_${name} COMMAND jba_gpu_check ${CMAKE_CURRENT_BINARY_DIR}/gpu_${case}.jba --backend ${be}
+                                            ${check_list})
+        set_tests_properties(${be}_${name} PROPERTIES FIXTURES_REQUIRED gpu_${case} LABELS gpu SKIP_RETURN_CODE 77)
+      endif()
+    endforeach()
+  endfunction()
   include(gpu_cases.cmake)
 endif()
 

@@ -17,9 +17,10 @@ jba_embed_wgsl(kJbaWgslReprojection ${_gen}/wgsl_reprojection.cpp
                ${PROJECT_SOURCE_DIR}/residuals/generated/wgsl/reprojection.wgsl)
 jba_embed_wgsl(kJbaWgslSolver ${_gen}/wgsl_solver.cpp ${CMAKE_CURRENT_SOURCE_DIR}/kernels/solver.wgsl)
 jba_embed_wgsl(kJbaWgslLinearize ${_gen}/wgsl_linearize.cpp ${CMAKE_CURRENT_SOURCE_DIR}/kernels/linearize.wgsl)
+jba_embed_wgsl(kJbaWgslTileSums ${_gen}/wgsl_tile_sums.cpp ${CMAKE_CURRENT_SOURCE_DIR}/kernels/tile_sums.wgsl)
 
 add_library(jba_webgpu STATIC src/backend.cpp ${_gen}/wgsl_reprojection.cpp ${_gen}/wgsl_solver.cpp
-                              ${_gen}/wgsl_linearize.cpp)
+                              ${_gen}/wgsl_linearize.cpp ${_gen}/wgsl_tile_sums.cpp)
 target_include_directories(jba_webgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/internal)
 target_link_libraries(jba_webgpu PUBLIC jba_core jba_cpu jba_gpu PRIVATE jba_internal jba_warnings)
 

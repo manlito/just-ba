@@ -80,25 +80,32 @@ int main() {
     EXPECT(s.final_cost == s.history.back().cost);
   }
 
-  // Same result, bit for bit, for any thread count.
-  {
-    const auto base = [] {
+  // Same result, bit for bit, for any thread count; the second time with free
+  // intrinsics and tight stopping, whose long conjugate gradients make the CPU form the
+  // reduced camera matrix (D172).
+  for (const int free : {0, jba::kFocal | jba::kDistortion}) {
+    const auto base = [&] {
       auto p = jba_test::random_problem(CameraModel::Radial, 12, 400, 25);
       perturb(p, 26);
+      p.intrinsics_free = {static_cast<std::uint8_t>(free)};
       return p;
     }();
-    std::vector<double> first;
+    jba::Problem first;
     double first_cost = 0;
     for (int threads : {1, 2, 3, 8}) {
       auto p = base;
       jba::SolverOptions o;
       o.num_threads = threads;
+      if (free != 0) o.function_tolerance = 1e-12;
       const auto s = jba::solve(p, o);
-      if (first.empty()) {
-        first = p.points;
+      if (free != 0) EXPECT(s.linear_iterations > 10 * s.iterations);
+      if (threads == 1) {
+        first = p;
         first_cost = s.final_cost;
       } else {
-        EXPECT(p.points == first);
+        EXPECT(p.points == first.points);
+        EXPECT(p.poses == first.poses);
+        EXPECT(p.intrinsics == first.intrinsics);
         EXPECT(s.final_cost == first_cost);
       }
     }
@@ -440,8 +447,10 @@ int main() {
       auto as_group = one, as_block = one;
       jba::set_intrinsics_groups(as_group, {0}, 0.003, inf, inf, 0.004, inf, inf);
       jba::set_intrinsics_prior(as_block, 0.005, inf, inf);
-      jba::solve(as_group, o);
-      jba::solve(as_block, o);
+      auto tight = o;  // the two take different steps, so only their minima compare
+      tight.function_tolerance = tight.parameter_tolerance = 1e-14;
+      jba::solve(as_group, tight);
+      jba::solve(as_block, tight);
       std::printf("intrinsics groups: group of one %.9f, block prior %.9f\n", as_group.intrinsics[0], as_block.intrinsics[0]);
       EXPECT_NEAR(as_group.intrinsics[0], as_block.intrinsics[0], 1e-6 * f0);
     }
