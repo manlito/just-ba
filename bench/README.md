@@ -55,7 +55,7 @@ are taken by hand on an otherwise idle machine; CI does not run this.
 | `apple-m5pro-metal-iterative.json` | The same Mac; Metal backend, iterative_schur, with Ceres with Accelerate alongside |
 | `rtx2070maxq-cuda-sparse.json` | The owner's laptop (i7-9750H, RTX 2070 Max-Q, Linux); CUDA backend, auto (sparse_schur with cuDSS), `--huge`; Ceres 2.2.0 with SuiteSparse (`ceres`) and Ceres master with cuDSS (`ceres_gpu`) alongside |
 | `rtx2070maxq-cuda-iterative.json` | The same laptop; CUDA backend, iterative_schur, `--large` |
-| `github-ubuntu-24.04.json` | CI's hosted Linux runner (4 threads), CPU backend, venice-52 left out; from a run of the CI job "benchmark gate (CPU)" at `9524cb8` (AMD EPYC 7763, 2 CPUs, GCC 13.3); times are compared only on that CPU model |
+| `github-ubuntu-24.04.json` | CI's hosted Linux runner (4 threads), CPU backend, venice-52 left out; from a run of the CI job "benchmark gate (CPU)" at `d65d881` (AMD EPYC 7763, 4 CPUs, GCC 13.3); times are compared only on that CPU model |
 
 The Mac's CPU and `metal-iterative` baselines were recorded again after D172 and D174, at
 `52f9316`. A macOS service kept one core busy meanwhile, and times were up to about 10%
@@ -63,8 +63,9 @@ above those of a quieter run earlier that day. Counts and costs were the same in
 run. On Metal the smallest problems (20 to 50 ms) vary by more than 10% from run to run,
 so repeat a comparison that reports only those as slower.
 
-GitHub's baseline predates D172: iteration counts have moved, so a comparison with it
-reports differences until it is recorded again from a CI run.
+GitHub's was recorded again after D172 too. A second run of the same commit, on an Intel
+Xeon 8573C, gave the same counts and costs bit for bit. Its times do not compare with
+the baseline before it, which came from another CPU model with 2 CPUs instead of 4.
 
 The milestone 5 comparison with Caspar and bae, which `run.py` does not drive, is in
 `competitors/`.
