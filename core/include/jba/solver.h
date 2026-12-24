@@ -64,8 +64,9 @@ struct Gauge {
 // Where the solve runs (document 03). The CPU backend works in double and is the
 // reference. The GPU backends, Metal (Apple GPUs) and CUDA (NVIDIA GPUs), do the
 // per-observation work and the linear solve in single precision on the GPU, and
-// every decision (costs, accepting a step) on the host in double; their answers
-// agree with the CPU's within single-precision tolerance, not bit for bit.
+// every decision (costs, accepting a step) in double, on the host or partly on a CUDA
+// GPU (D175); their answers agree with the CPU's within single-precision tolerance,
+// not bit for bit.
 enum class BackendKind {
   Cpu,
   Metal,

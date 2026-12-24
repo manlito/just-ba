@@ -18,7 +18,8 @@ forming it and factorizing it with a sparse direct solver (SPARSE_SCHUR).
 SPARSE_SCHUR on the GPUs where it fits the device's memory, ITERATIVE_SCHUR
 otherwise and on the CPU. `SolverSummary.linear_solver` reports which one ran.
 
-The GPUs work in single precision, with the decisions of the trust region made in
-double on the host; their results agree with the CPU's within single-precision
+The GPUs do most of their work in single precision, with the decisions of the trust
+region made in double: on the host, and on CUDA partly on the GPU, which keeps the points
+and their costs in double. Their results agree with the CPU's within single-precision
 tolerance. The CPU backend is the reference and the fallback on machines without a
 supported GPU. Results do not depend on the number of threads.

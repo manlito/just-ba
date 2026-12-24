@@ -38,7 +38,7 @@ app could use WebGPU alone, or at least good enough for a browser-only demo?
   main size range (D5), solves in about 4 s in Chrome; a single-threaded WebAssembly
   CPU solve of the 500-image walk takes 9.1 s against 0.66 s on WebGPU.
 
-**Update, 2026-12-22 (D173, D174).** The speeds in this document are those of the
+**Update, 2026-12-22 (D173, D174; CUDA's own version is D175 and D176).** The speeds in this document are those of the
 exploration. Since then the solver forms the reduced camera matrix on the GPU for long
 iterative solves too, and iterates on it on the host. Seconds, warm, before and after,
 on the same Mac:

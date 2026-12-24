@@ -17,7 +17,8 @@
 //   JBA_ALL_TILE_SHAPES, JBA_LINEARIZE_SCALES  optional (D173): compile-time tile
 //                     sizes for every camera model; linearize kernels that scale
 //
-// Single precision throughout; every decision is taken on the host in double.
+// Single precision throughout; every decision is taken in double outside these kernels:
+// on the host, or partly by the CUDA device's own (D175).
 //
 // Every accumulation is a gather in a fixed order (document 03, "Accumulation without
 // float atomics"): each output is written by one thread, and sums over long lists are

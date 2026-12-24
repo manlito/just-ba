@@ -271,6 +271,12 @@ factorizes in double a reduced system formed in single precision; where that sys
 is not positive definite the step falls back to conjugate gradients instead of
 iterative refinement.
 
+On CUDA the same double-precision work is split (D175): the points, the reprojection cost
+and the whitened residuals are on the device, the cameras, the factors and the decision
+itself on the host. Conjugate gradients on the formed matrix run on the device in double
+too (D176). The linearization and the forming of the reduced system stay in single
+precision, as on Metal.
+
 ## Accumulation without float atomics
 
 Building the normal equations means adding many small blocks into shared rows. On
@@ -380,5 +386,5 @@ third_party/     reference solver build (Ceres), test-only
 | Default linear strategy (A, B or C) per problem size | Metal and CUDA with cuDSS: B wherever it fits the device, measured end to end from 16 to 10,000 images and on tracks of 8 to 100 images (D92, D98, D102). CPU: benchmark once it has B |
 | Preconditioner beyond block-Jacobi | Benchmark on ill-conditioned prior-heavy problems |
 | Symbolic tool | Decided: wrenfold (D45) |
-| Whether CUDA double is worth shipping | Accuracy results in single precision |
+| Whether the shared kernels are worth building in double on CUDA | Accuracy results in single precision. The points' side and the conjugate gradients on the formed matrix are in double already (D175, D176) |
 | Atomics fast mode on CUDA | Benchmark |

@@ -457,6 +457,14 @@ problem of the small and medium classes, warm and cold. venice-52 is excepted as
 above in where it ends (bae and Metal end lower), not in speed. The Windows
 confirmation is outstanding.
 
+Update, 2026-12-24 (D175, D176): the figures above are those of the milestone. The CUDA
+backend has since become about 1.9 times faster with either solver, measured before and
+after on an RTX 4090 (warm, geometric mean over the twelve problems of `--large`; the
+10,000-image walk 2.42 to 1.10 s with sparse_schur). The device is no longer only the 240
+lines above: the points, strategy B's lists and the conjugate gradients on the formed
+matrix are on it too. The 10,000-image walk now needs 5.0 GB of GPU memory instead of 4.0.
+Not measured again: the laptop, and the comparisons with Ceres, Caspar and bae.
+
 Reviewed in document 14, whose findings changed the figures above: the first
 version of them timed the iterations only (`time_seconds` then started after the
 backend's set-up) and did not record the Caspar and bae runs. Fixed since (D101 to
