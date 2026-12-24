@@ -55,6 +55,8 @@ are taken by hand on an otherwise idle machine; CI does not run this.
 | `apple-m5pro-metal-iterative.json` | The same Mac; Metal backend, iterative_schur, with Ceres with Accelerate alongside |
 | `rtx2070maxq-cuda-sparse.json` | The owner's laptop (i7-9750H, RTX 2070 Max-Q, Linux); CUDA backend, auto (sparse_schur with cuDSS), `--huge`; Ceres 2.2.0 with SuiteSparse (`ceres`) and Ceres master with cuDSS (`ceres_gpu`) alongside |
 | `rtx2070maxq-cuda-iterative.json` | The same laptop; CUDA backend, iterative_schur, `--large` |
+| `rtx4090-cuda-sparse.json` | A rented machine (RTX 4090, AMD EPYC 7B13 limited to 16 threads with `taskset -c 0-15`, CUDA 13.2, Linux); CUDA backend, sparse_schur with cuDSS, `--huge` |
+| `rtx4090-cuda-iterative.json` | The same machine; CUDA backend, iterative_schur, `--large` |
 | `github-ubuntu-24.04.json` | CI's hosted Linux runner (4 threads), CPU backend, venice-52 left out; from a run of the CI job "benchmark gate (CPU)" at `d65d881` (AMD EPYC 7763, 4 CPUs, GCC 13.3); times are compared only on that CPU model |
 
 The Mac's CPU and `metal-iterative` baselines were recorded again after D172 and D174, at
@@ -66,6 +68,12 @@ so repeat a comparison that reports only those as slower.
 GitHub's was recorded again after D172 too. A second run of the same commit, on an Intel
 Xeon 8573C, gave the same counts and costs bit for bit. Its times do not compare with
 the baseline before it, which came from another CPU model with 2 CPUs instead of 4.
+
+The RTX 4090 baselines were recorded at `133abe4`, after D175 and D176. The sources were
+copied there without the repository, so the commit in the files was filled in afterwards.
+A second run of each passed `--compare`. The laptop's CUDA baselines are older than D145,
+D175 and D176: `--compare` reports changed counts and costs there until they are recorded
+again.
 
 The milestone 5 comparison with Caspar and bae, which `run.py` does not drive, is in
 `competitors/`.
@@ -93,15 +101,15 @@ where `build/accel` is a just-ba build configured with
 `-DJBA_WITH_CERES=ON -DCMAKE_PREFIX_PATH=$PWD/build/ceres-2.2.0-accelerate`. `--large` adds two
 problems in the main size range (walks of 500 and 2,000 images), `--huge` those and
 the 10,000-image walk of document 07; they are in the CUDA baselines only. With
-`--only`, `--compare` checks only the problems run. The CUDA baseline above was
-taken with:
+`--only`, `--compare` checks only the problems run. The laptop's CUDA baseline
+above was taken with:
 
 ```bash
 python3 bench/run.py --build <build> --backend cuda --huge --ceres <ceres 2.2.0 build>/tests/ceres/jba_ceres_solve --ceres-sparse-library suite_sparse --ceres-gpu <ceres master build>/tests/ceres/jba_ceres_solve --out bench/baseline/rtx2070maxq-cuda-sparse.json
 ```
 
 Baselines recorded before D101 (times without the set-up) are refused by `--compare`.
-The CUDA baselines were recorded from the working tree of `6eb33fb` (marked dirty:
+The laptop's CUDA baselines were recorded from the working tree of `6eb33fb` (marked dirty:
 the same code with a temporary debug print to stderr).
 
 ## The GPU check (by hand)
