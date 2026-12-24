@@ -1,7 +1,7 @@
 # CUDA backend (milestone 5): the shared GPU kernels (D96) compiled by nvcc, and its
 # Device. Needs only the CUDA runtime, linked statically (document 03).
 find_package(CUDAToolkit REQUIRED)
-add_library(jba_cuda STATIC src/backend.cu)
+add_library(jba_cuda STATIC src/backend.cu src/matrix_cg.cu src/point_side.cu src/tile_lists.cu)
 target_include_directories(jba_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kernels
                            ${PROJECT_SOURCE_DIR}/residuals/generated/cuda)
 target_link_libraries(jba_cuda PUBLIC jba_core jba_cpu jba_gpu PRIVATE CUDA::cudart_static jba_internal jba_warnings)

@@ -53,10 +53,6 @@ constexpr float kPivotFloor = 1e-6f;
 constexpr std::size_t kChunkObservations = 32;
 constexpr std::size_t kTileChunk = 1024;  // entries per group of schur_tiles
 using cpu::kResidualResetPeriod;
-// The reduced camera matrix is planned once the solve has taken this many conjugate
-// gradients iterations per pair of a point's observations per observation (D174). A
-// plan costs about as much as 3 of these; a problem with few iterations never pays it.
-constexpr double kPlanIterations = 3;
 constexpr int kMaxUnfitMatrices = 3;  // formed matrices that were not positive definite
 constexpr int kMaxFailedFactorizations = 3;  // in a row, for a reason other than the matrix
 // Test hooks (testing::).
@@ -120,6 +116,9 @@ struct GpuBackend::Impl {
   std::vector<std::uint32_t> csc_src;
   std::vector<double> csc_vals, rhs;
   std::unique_ptr<DirectSolver> solver;
+  // The points, the residuals and the reprojection cost on the device, in double (D175);
+  // null where the host has them. sys's points are then the start's until sync_points().
+  std::unique_ptr<PointSide> points_dev;
 
   // iterative_schur with the matrix formed (D174): the device forms the tiles as for
   // strategy B, the host runs the conjugate gradients on them in double. The implicit
@@ -127,7 +126,8 @@ struct GpuBackend::Impl {
   // matrix is far smaller. A step whose matrix lost definiteness to single precision
   // takes the implicit product instead.
   enum class Matrix { Never, Waiting, On } matrix = Matrix::Never;
-  double plan_after = 0;  // iterations before the matrix is planned
+  double plan_after = 0;  // iterations before the matrix is planned (Device::plan_iterations)
+  std::unique_ptr<MatrixSolver> matrix_dev;  // runs them on the device instead (D176)
   double iterations_done = 0;
   int unfit = 0;
   cpu::BlockMatrix S;
@@ -172,6 +172,12 @@ struct GpuBackend::Impl {
   template <typename T, typename F>
   Buffer mirrored(std::size_t count, F*& field) {
     return buffer<T>(count, field, nullptr, true);
+  }
+
+  // A buffer of `count` T that only the device touches, or that the host does too.
+  template <typename T, typename F>
+  Buffer mirrored_if(bool host_too, std::size_t count, F*& field) {
+    return buffer<T>(count, field, nullptr, host_too);
   }
 
   // A buffer of `count` T that fill(T*) writes, in place where the device lets it.
@@ -231,8 +237,15 @@ struct GpuBackend::Impl {
     // Observations.
     converted<std::int32_t>(sys.o_img, args.o_img);
     converted<std::int32_t>(sys.o_pt, args.o_pt);
-    converted<float>(sys.o_xy, args.o_xy);
-    converted<float>(sys.o_w, args.o_w);
+    // Depth rows are the host's, and need its points.
+    const bool on_device = dev->has_point_side() && !sys.has_depth;
+    if (on_device) {  // the point side fills them from the doubles
+      buffer<float>(2 * nobs, args.o_xy);
+      buffer<float>(nobs, args.o_w);
+    } else {
+      converted<float>(sys.o_xy, args.o_xy);
+      converted<float>(sys.o_w, args.o_w);
+    }
     converted<std::int32_t>(sys.o_pose, args.o_pose);
     converted<std::int32_t>(sys.o_intr, args.o_intr);
     if (sys.has_depth) {
@@ -361,14 +374,16 @@ struct GpuBackend::Impl {
     // Parameters, written before each linearization.
     poses = mirrored<float>(8 * n_img, args.poses);
     rc = mirrored<float>(4 * n_img, args.rc);
-    points = mirrored<float>(3 * npts, args.points);
+    points = mirrored_if<float>(!on_device, 3 * npts, args.points);
     intr = mirrored<float>(np * n_blk, args.intr);
     basis = mirrored<float>(sys.basis.size(), args.basis);
     f_scale = mirrored<float>(sys.nf, args.f_scale);
-    e_scale = mirrored<float>(sys.ne, args.e_scale);
-    hres = mirrored<float>(2 * nobs, args.hres);
-    res_cur.assign(2 * nobs, 0);
-    res_cand.assign(2 * nobs, 0);
+    e_scale = mirrored_if<float>(!on_device, sys.ne, args.e_scale);
+    hres = mirrored_if<float>(!on_device, 2 * nobs, args.hres);
+    if (!on_device) {
+      res_cur.assign(2 * nobs, 0);
+      res_cand.assign(2 * nobs, 0);
+    }
 
     // Linearization and step.
     buffer<float>(2 * nobs, args.r);
@@ -385,8 +400,8 @@ struct GpuBackend::Impl {
     buffer<float>(roff, args.fm);
     diag_f = mirrored<float>(sys.nf, args.diag_f);
     g_f = mirrored<float>(sys.nf, args.g_f);
-    diag_e = mirrored<float>(sys.ne, args.diag_e);
-    g_e = mirrored<float>(sys.ne, args.g_e);
+    diag_e = mirrored_if<float>(!on_device, sys.ne, args.diag_e);
+    g_e = mirrored_if<float>(!on_device, sys.ne, args.g_e);
     buffer<float>(sys.nf, args.d2_f);
     buffer<float>(sys.ne, args.d2_e);
     buffer<float>(9 * npts, args.Cinv);
@@ -401,8 +416,22 @@ struct GpuBackend::Impl {
     buffer<float>(sys.nf, args.z);
     buffer<float>(sys.nf, args.p);
     buffer<float>(sys.nf, args.q);
-    dx_e = mirrored<float>(sys.ne, args.dx_e);
+    dx_e = mirrored_if<float>(!on_device, sys.ne, args.dx_e);
 
+    set_sizes();
+    if (on_device) {
+      PointSideData d;
+      d.model = static_cast<int>(sys.model);
+      d.args = args;
+      d.n_img = n_img;
+      d.intr_size = sys.cur.intr.size();
+      d.loss_scale = sys.loss.scale;
+      d.xy = sys.o_xy.data();
+      d.w = sys.o_w.data();
+      d.points = sys.cur.points.data();
+      std::copy_n(centre, 3, d.centre);
+      points_dev = dev->point_side(d);
+    }
     if (direct) setup_direct();  // may leave strategy B
     if (!direct) {
       if (dev->forms_matrix() && sys.nf > 0) {
@@ -412,7 +441,7 @@ struct GpuBackend::Impl {
           const double n = static_cast<double>(sys.pt_begin[j + 1] - sys.pt_begin[j]);
           if (sys.point_off[j] >= 0) pairs += n * n / 2;
         }
-        plan_after = kPlanIterations * pairs / static_cast<double>(std::max<std::size_t>(nobs, 1));
+        plan_after = dev->plan_iterations() * pairs / static_cast<double>(std::max<std::size_t>(nobs, 1));
       }
       buffer<float>(1, args.Eo);
       buffer<float>(1, args.Go);
@@ -423,7 +452,16 @@ struct GpuBackend::Impl {
       tile_vals = buffer<float>(1, args.tile_vals);
     }
 
-    args.nobs = static_cast<std::uint32_t>(nobs);
+    args.ntiles = static_cast<std::uint32_t>(ntiles);
+    args.ntile_chunks = static_cast<std::uint32_t>(ntile_chunks);
+    state_buf = dev->alloc(sizeof(State), nullptr, true);
+    dev->bind(args, state_buf);
+    linearize_k = linearize_kernel(sys.model);
+  }
+
+  // The sizes and options in args; the tiles' come later.
+  void set_sizes() {
+    args.nobs = static_cast<std::uint32_t>(sys.nobs);
     args.npts = static_cast<std::uint32_t>(npts);
     args.nf = static_cast<std::uint32_t>(sys.nf);
     args.ne = static_cast<std::uint32_t>(sys.ne);
@@ -432,17 +470,17 @@ struct GpuBackend::Impl {
     args.ngunits = static_cast<std::uint32_t>(ngunits);
     args.ngsplits = static_cast<std::uint32_t>(ngsplits);
     args.nfac = static_cast<std::uint32_t>(nfac);
-    args.np = static_cast<std::uint32_t>(np);
-    args.ntiles = static_cast<std::uint32_t>(ntiles);
-    args.ntile_chunks = static_cast<std::uint32_t>(ntile_chunks);
+    args.np = static_cast<std::uint32_t>(sys.np);
     args.has_depth = sys.has_depth ? 1 : 0;
     args.has_intr = any_intr ? 1 : 0;
     args.loss_type = static_cast<std::int32_t>(sys.loss.type);
     args.loss_scale = static_cast<float>(sys.loss.scale);
     args.pivot_floor = kPivotFloor;
-    state_buf = dev->alloc(sizeof(State), nullptr, true);
-    dev->bind(args, state_buf);
-    linearize_k = linearize_kernel(sys.model);
+  }
+
+  // The host's points brought up to date.
+  void sync_points() {
+    if (points_dev) points_dev->read(sys.cur.points);
   }
 
   // Strategy B's structure, counted before anything is built (setup_direct): the
@@ -460,6 +498,7 @@ struct GpuBackend::Impl {
     std::size_t ntiles = 0, entries = 0, tile_chunks = 0, nvals = 0, nnz = 0;
     std::size_t eo_floats = 0;  // E (and G) per observation and role
     std::size_t device_bytes = 0;
+    Buffer entry_buf;  // the entries, where the device listed them
   };
 
   // The tile entries of block A, in the order the tiles' sums take them: for each
@@ -530,6 +569,13 @@ struct GpuBackend::Impl {
         }
       }
     }
+    factor_entries(P, A, emit);
+  }
+
+  // The entries of the factors touching block A, which follow its observations'.
+  template <typename Emit>
+  void factor_entries(const DirectPlan& P, std::size_t A, Emit&& emit) const {
+    const int a = static_cast<int>(A);
     for (const std::uint32_t f : P.fac_of[A]) {
       const auto& [fs, fl] = fac_index[f];
       for (int sa = 0; sa < fs->nslots; ++sa) {
@@ -551,6 +597,8 @@ struct GpuBackend::Impl {
     const std::size_t nfb = sys.fblocks.size(), nobs = sys.nobs;
     block_at.assign(sys.nf + 1, -1);  // f offset -> block
     for (std::size_t b = 0; b < nfb; ++b) block_at[static_cast<std::size_t>(sys.fblocks[b].offset)] = static_cast<int>(b);
+    plan_factors(P);
+    if (plan_on_device(P)) return P;
     P.obs_blocks.resize(nobs);
     P.pos_img.resize(nobs);
     P.pos_ib.resize(nobs);
@@ -578,20 +626,6 @@ struct GpuBackend::Impl {
           P.intr_first[k] = first;
         }
     });
-    fac_index.clear();
-    P.fac_of.assign(nfb, {});
-    for (const auto& fs : sys.fsets)
-      for (std::size_t f = 0; f < fs.count; ++f) {
-        const auto fg = static_cast<std::uint32_t>(fac_index.size());
-        fac_index.push_back({&fs, f});
-        for (int sl = 0; sl < fs.nslots; ++sl) {
-          const int o = fs.off(f, sl);
-          if (o < 0) continue;
-          auto& l = P.fac_of[static_cast<std::size_t>(block_at[static_cast<std::size_t>(o)])];
-          if (l.empty() || l.back() != fg) l.push_back(fg);
-        }
-      }
-
     // Count each block's tiles and entries, in parallel over the blocks.
     P.tiles_of.assign(nfb, {});
     sys.pool.parallel_for(
@@ -615,7 +649,79 @@ struct GpuBackend::Impl {
         },
         1);
 
+    count_plan(P);
+    return P;
+  }
+
+  // The factors that touch each block, and the index of each.
+  void plan_factors(DirectPlan& P) {
+    const std::size_t nfb = sys.fblocks.size();
+    fac_index.clear();
+    P.fac_of.assign(nfb, {});
+    for (const auto& fs : sys.fsets)
+      for (std::size_t f = 0; f < fs.count; ++f) {
+        const auto fg = static_cast<std::uint32_t>(fac_index.size());
+        fac_index.push_back({&fs, f});
+        for (int sl = 0; sl < fs.nslots; ++sl) {
+          const int o = fs.off(f, sl);
+          if (o < 0) continue;
+          auto& l = P.fac_of[static_cast<std::size_t>(block_at[static_cast<std::size_t>(o)])];
+          if (l.empty() || l.back() != fg) l.push_back(fg);
+        }
+      }
+  }
+
+  // The tile entries listed by the device where it can (D175), the same as tile_entries
+  // in the same order, and the tiles they make.
+  bool plan_on_device(DirectPlan& P) {
+    const std::size_t nfb = sys.fblocks.size();
+    TileListInput in;
+    in.args = args;
+    in.nblocks = nfb;
+    in.block_at.assign(block_at.begin(), block_at.end());
+    in.blocks.resize(nfb);
+    in.factors.resize(nfb);
     for (std::size_t A = 0; A < nfb; ++A) {
+      std::size_t q0, q1;
+      const std::vector<std::size_t>* list;
+      sys.obs_range(sys.fblocks[A], q0, q1, list);
+      if (list != nullptr && q1 > q0) {
+        const auto kind = sys.fblocks[A].kind;
+        in.blocks[A] = {kind == cpu::BlockKind::Pose ? 0 : (kind == cpu::BlockKind::Intrinsics ? 1 : 2),
+                        static_cast<std::uint32_t>(q0), static_cast<std::uint32_t>(q1)};
+      }
+      factor_entries(P, A, [&](int B, const TileEntry& e) {
+        in.factors[A].push_back({static_cast<std::uint32_t>(B), e});
+      });
+    }
+    const std::size_t eo_bytes = 2 * eo_floats() * sizeof(float);
+    in.check = [&](std::size_t entries) {
+      DirectPlan size;
+      size.entries = entries;
+      size.device_bytes = entries * sizeof(TileEntry) + eo_bytes;
+      if (const std::string why = unfit_plan(size); !why.empty()) throw DoesNotFit(dev->name() + ": " + why);
+    };
+    std::vector<TileCount> tiles;
+    if (!dev->list_tiles(in, &P.entry_buf, &tiles)) return false;
+    P.tiles_of.assign(nfb, {});
+    for (std::size_t A = 0; A < nfb; ++A) P.tiles_of[A].push_back({static_cast<int>(A), 0});  // every diagonal tile
+    for (const TileCount& t : tiles) {
+      if (t.a == t.b) P.tiles_of[t.a].front().second = t.entries;
+      else P.tiles_of[t.a].push_back({static_cast<int>(t.b), t.entries});
+    }
+    count_plan(P);
+    P.device_bytes -= P.entries * sizeof(TileEntry);  // already allocated
+    return true;
+  }
+
+  std::size_t eo_floats() const {
+    const std::size_t np = static_cast<std::size_t>(sys.np), nobs = sys.nobs;
+    return 18 * nobs + (sys.has_depth ? 6 * nobs : 0) + (any_intr ? 3 * np * nobs : 0);
+  }
+
+  // The plan's sizes, from its tiles.
+  void count_plan(DirectPlan& P) const {
+    for (std::size_t A = 0; A < sys.fblocks.size(); ++A) {
       const auto& fa = sys.fblocks[A];
       for (const auto& [B, n] : P.tiles_of[A]) {
         const auto& fb = sys.fblocks[static_cast<std::size_t>(B)];
@@ -627,11 +733,9 @@ struct GpuBackend::Impl {
           for (int y = 0; y < fb.size; ++y) P.nnz += fb.offset + y >= fa.offset + col;
       }
     }
-    const std::size_t np = static_cast<std::size_t>(sys.np);
-    P.eo_floats = 18 * nobs + (sys.has_depth ? 6 * nobs : 0) + (any_intr ? 3 * np * nobs : 0);
+    P.eo_floats = eo_floats();
     P.device_bytes = P.ntiles * sizeof(Tile) + P.tile_chunks * (sizeof(TileChunk) + kChunkFloats * sizeof(float)) +
                      P.entries * sizeof(TileEntry) + 2 * P.eo_floats * sizeof(float) + P.nvals * sizeof(float);
-    return P;
   }
 
   // Strategy B: the tile lists, the per-observation E and G, and the lower triangle in
@@ -700,7 +804,7 @@ struct GpuBackend::Impl {
       }
       tile_first[nfb] = t;
     }
-    filled<TileEntry>(P.entries, args.entries, [&](TileEntry* entries) {
+    const auto fill_entries = [&](TileEntry* entries) {
       sys.pool.parallel_for(
           nfb,
           [&](std::size_t a0, std::size_t a1) {
@@ -711,13 +815,18 @@ struct GpuBackend::Impl {
             }
           },
           1);
-    });
+    };
+    if (P.entry_buf.bytes > 0)  // the device listed them
+      args.entries = reinterpret_cast<const TileEntry*>(static_cast<std::uintptr_t>(P.entry_buf.address));
+    else
+      filled<TileEntry>(P.entries, args.entries, fill_entries);
     ntiles = tiles.size();
     ntile_chunks = tchunks.size();
     buffer<Tile>(tiles.size(), args.tiles, tiles.data());
     buffer<TileChunk>(tchunks.size(), args.tile_chunks, tchunks.data());
     buffer<float>(kChunkFloats * tchunks.size(), args.tile_partial);
-    tile_vals = mirrored<float>(P.nvals, args.tile_vals);
+    const bool host_reads = !(direct ? solver->on_device() : dev->forms_matrix_on_device());
+    tile_vals = mirrored_if<float>(host_reads, P.nvals, args.tile_vals);
     // Each observation's E and G per role (obs_schur_e, obs_schur_g), by list place.
     const std::size_t n_dep = sys.has_depth ? 6 * sys.nobs : 0;
     args.eo_dep = static_cast<std::uint32_t>(18 * sys.nobs);
@@ -770,22 +879,30 @@ struct GpuBackend::Impl {
           }
         },
         1);
-    csc_vals.assign(csc_rows.size(), 0.0);
-    rhs.assign(sys.nf, 0.0);
+    if (!solver->on_device()) {
+      csc_vals.assign(csc_rows.size(), 0.0);
+      rhs.assign(sys.nf, 0.0);
+    }
     if (sys.nf == 0) return;
     solver->analyze(sys.nf, csc_begin, csc_rows);
+    if (solver->on_device()) solver->set_sources(csc_src);
   }
 
   // iterative_schur's matrix, planned between two steps: false when it does not fit.
   bool plan_matrix() {
-    const DirectPlan P = plan_direct();
-    if (!unfit_plan(P).empty()) return false;
     std::vector<std::size_t> tile_first;
     try {
+      const DirectPlan P = plan_direct();
+      if (!unfit_plan(P).empty()) return false;
       host_tiles = setup_tiles(P, tile_first);
       args.ntiles = static_cast<std::uint32_t>(ntiles);
       args.ntile_chunks = static_cast<std::uint32_t>(ntile_chunks);
       dev->bind(args, state_buf);
+      std::vector<FBlockDesc> f;
+      for (const auto& fb : sys.fblocks)
+        f.push_back({fb.offset, fb.size, fb.pinv_offset, static_cast<std::int32_t>(fb.kind)});
+      matrix_dev = dev->matrix_solver(f, host_tiles);
+      if (matrix_dev) return true;
     } catch (const DoesNotFit&) {
       // The device goes on with the arguments it has.
       return false;
@@ -861,6 +978,12 @@ struct GpuBackend::Impl {
 
   // Factorizes the tiles the device formed and solves S dx_f = b into x.
   FactorStatus direct_solve() {
+    if (solver->on_device() && sys.nf > 0) {
+      const FactorStatus st = solver->factor_solve_tiles(tile_vals, bvec, x);
+      if (testing_factor_failures == 0) return st;
+      --testing_factor_failures;
+      return testing_factor_status;
+    }
     // Nothing free on the camera side (only points are refined): the reduced system
     // is empty, dx_f has no entries, and the solver must not see the empty structure.
     if (sys.nf == 0) return FactorStatus::Solved;
@@ -977,16 +1100,19 @@ struct GpuBackend::Impl {
         rcp[4 * i + c] = static_cast<float>(Rc[c]);
       }
     }
-    float* pts = host(points);
-    sys.pool.parallel_for(npts, [&](std::size_t j0, std::size_t j1) {
-      for (std::size_t j = j0; j < j1; ++j)
-        for (int c = 0; c < 3; ++c) pts[3 * j + c] = static_cast<float>(P.points[3 * j + c] - centre[c]);
-    });
+    if (!points_dev) {
+      float* pts = host(points);
+      sys.pool.parallel_for(npts, [&](std::size_t j0, std::size_t j1) {
+        for (std::size_t j = j0; j < j1; ++j)
+          for (int c = 0; c < 3; ++c) pts[3 * j + c] = static_cast<float>(P.points[3 * j + c] - centre[c]);
+      });
+      dev->to_device(points);
+    }
     float* k = host(intr);
     for (std::size_t c = 0; c < P.intr.size(); ++c) k[c] = static_cast<float>(P.intr[c]);
     float* B = host(basis);
     for (std::size_t c = 0; c < sys.basis.size(); ++c) B[c] = static_cast<float>(sys.basis[c]);
-    for (const Buffer* b : {&poses, &rc, &points, &intr, &basis}) dev->to_device(*b);
+    for (const Buffer* b : {&poses, &rc, &intr, &basis}) dev->to_device(*b);
   }
 
   // Depth rows and factors in double on the host, unscaled.
@@ -1023,6 +1149,11 @@ struct GpuBackend::Impl {
   // Cost in double at P (System::cost_of), keeping the whitened reprojection
   // residuals in `out`.
   double cost_of(const cpu::Params& P, std::vector<float>& out) {
+    if (points_dev) {
+      double sum = points_dev->cost(&P == &sys.cand, P.poses, P.intr);
+      for (const auto& fs : sys.fsets) sum += sys.factor_cost(fs, P);
+      return sum;
+    }
     const std::size_t np = static_cast<std::size_t>(sys.np);
     double c = 0.5 * sys.pool.sum(sys.nobs, [&](std::size_t k) {
       const auto i = static_cast<std::size_t>(sys.o_img[k]);
@@ -1048,8 +1179,12 @@ struct GpuBackend::Impl {
     sys.update_bases();
     if (!res_cur_valid) cost_of(sys.cur, res_cur);
     res_cur_valid = true;
-    std::memcpy(hres.host, res_cur.data(), res_cur.size() * sizeof(float));
-    dev->to_device(hres);
+    if (points_dev) {
+      points_dev->load();
+    } else {
+      std::memcpy(hres.host, res_cur.data(), res_cur.size() * sizeof(float));
+      dev->to_device(hres);
+    }
     upload_parameters();
     host_rows();
     // With the scale known, the linearize kernel applies it, where it can: one batch.
@@ -1060,20 +1195,25 @@ struct GpuBackend::Impl {
     lin.mode = fold ? 1 : 0;
     run(linearize_k, sys.nobs, lin);
     if (compute_scaling) encode_colnorm();
-    if (compute_scaling) dev->finish_and_read({&diag_f, &diag_e});
+    if (compute_scaling && points_dev) dev->finish_and_read({&diag_f});
+    else if (compute_scaling) dev->finish_and_read({&diag_f, &diag_e});
     else if (!fold) dev->finish();
     if (compute_scaling) {
       // Ceres: scale = 1 / (1 + column norm), from the first Jacobian.
       const float* df = host(diag_f);
-      const float* de = host(diag_e);
       for (std::size_t c = 0; c < sys.nf; ++c) sys.f_scale[c] = 1 / (1 + std::sqrt(static_cast<double>(df[c])));
-      for (std::size_t c = 0; c < sys.ne; ++c) sys.e_scale[c] = 1 / (1 + std::sqrt(static_cast<double>(de[c])));
       float* fs = host(f_scale);
-      float* es = host(e_scale);
       for (std::size_t c = 0; c < sys.nf; ++c) fs[c] = static_cast<float>(sys.f_scale[c]);
-      for (std::size_t c = 0; c < sys.ne; ++c) es[c] = static_cast<float>(sys.e_scale[c]);
       dev->to_device(f_scale);
-      dev->to_device(e_scale);
+      if (points_dev) {
+        points_dev->set_scale();
+      } else {
+        const float* de = host(diag_e);
+        for (std::size_t c = 0; c < sys.ne; ++c) sys.e_scale[c] = 1 / (1 + std::sqrt(static_cast<double>(de[c])));
+        float* es = host(e_scale);
+        for (std::size_t c = 0; c < sys.ne; ++c) es[c] = static_cast<float>(sys.e_scale[c]);
+        dev->to_device(e_scale);
+      }
       sys.have_scaling = true;
     }
     if (!fold) dev->begin();
@@ -1084,12 +1224,17 @@ struct GpuBackend::Impl {
     encode_colnorm();
     eo_current = direct || matrix == Matrix::On;
     if (eo_current) run(Kernel::ObsSchurE, any_intr ? 2 * sys.nobs : sys.nobs);
-    dev->finish_and_read({&g_f, &g_e});
+    if (points_dev) dev->finish_and_read({&g_f});
+    else dev->finish_and_read({&g_f, &g_e});
     const float* gf = host(g_f);
-    const float* ge = host(g_e);
     double m = 0;
     for (std::size_t c = 0; c < sys.nf; ++c) m = std::max(m, std::abs(gf[c] / sys.f_scale[c]));
-    for (std::size_t c = 0; c < sys.ne; ++c) m = std::max(m, std::abs(ge[c] / sys.e_scale[c]));
+    if (points_dev) {
+      m = std::max(m, points_dev->gradient_max());
+    } else {
+      const float* ge = host(g_e);
+      for (std::size_t c = 0; c < sys.ne; ++c) m = std::max(m, std::abs(ge[c] / sys.e_scale[c]));
+    }
     gmax = m;
   }
 
@@ -1116,16 +1261,20 @@ struct GpuBackend::Impl {
         if (!eo_current) run(Kernel::ObsSchurE, any_intr ? 2 * sys.nobs : sys.nobs);
         eo_current = true;
         tiles();
-        if (sys.nf > 0) dev->finish_and_read({&tile_vals, &bvec});
-        else dev->finish();
+        // A solver on the device goes on from its buffers; the state is read after it.
+        const bool stays = direct ? solver->on_device() : matrix_dev != nullptr;
+        if (!stays && sys.nf > 0) dev->finish_and_read({&tile_vals, &bvec});
+        else if (!stays) dev->finish();
       } else {
         dev->finish();
       }
     }
     bool iterative = !direct;
     if (formed) {
+      if (matrix_dev) dev->finish();
       if (s.bad) return out;
-      iterative = !matrix_solve(eta, min_it, max_it, out.linear_iterations);
+      iterative = !(matrix_dev ? matrix_dev->solve(tile_vals, bvec, x, eta, min_it, max_it, &out.linear_iterations)
+                               : matrix_solve(eta, min_it, max_it, out.linear_iterations));
       if (testing_reject_matrices > 0) {
         --testing_reject_matrices;
         iterative = true;
@@ -1140,8 +1289,12 @@ struct GpuBackend::Impl {
       // system, which tolerates it. A factorization that ran out of memory ends
       // strategy B for the solve (Auto) or the solve (sparse_schur asked for).
       out.linear_iterations = 1;
-      if (s.bad) return out;
+      if (!solver->on_device() && s.bad) return out;
       const FactorStatus st = direct_solve();
+      if (solver->on_device()) {
+        dev->finish();
+        if (s.bad) return out;
+      }
       if (st == FactorStatus::OutOfMemory) {
         if (!allow_fallback)
           throw DoesNotFit(dev->name() + ": sparse_schur ran out of device memory in the factorization; "
@@ -1197,11 +1350,13 @@ struct GpuBackend::Impl {
       reduce(0, args.vals, nullptr, npts + nfac, jba_gpu::kSlotModel, 0);
       // vals: the terms (npts + nfac), then their magnitudes (back_substitute, factor_model).
       reduce(0, args.vals + (npts + nfac), nullptr, npts + nfac, jba_gpu::kSlotModelAbs, 0);
-      dev->finish_and_read({&x, &dx_e});
+      if (points_dev) dev->finish_and_read({&x});
+      else dev->finish_and_read({&x, &dx_e});
     }
     out.model_cost_change = -static_cast<double>(s.slot[jba_gpu::kSlotModel]);
     const double resolvable = kResolvable * static_cast<double>(s.slot[jba_gpu::kSlotModelAbs]);
-    out.step_norm = sys.retract(host(x), host(dx_e));
+    out.step_norm = points_dev ? std::sqrt(sys.retract_cameras(host(x)) + points_dev->step())
+                               : sys.retract(host(x), host(dx_e));
     out.valid = std::isfinite(out.model_cost_change) && out.model_cost_change > 0 && std::isfinite(out.step_norm);
     if (std::isfinite(out.model_cost_change) && std::abs(out.model_cost_change) <= resolvable) {
       out.valid = false;
@@ -1247,11 +1402,19 @@ int matrix_steps() { return testing_matrix_steps; }
 GpuBackend::~GpuBackend() = default;
 
 double GpuBackend::cost() {
+  double c = 0;
   impl_->res_cur_valid = true;
-  return impl_->cost_of(impl_->sys.cur, impl_->res_cur);
+  impl_->dev->scoped([&] { c = impl_->cost_of(impl_->sys.cur, impl_->res_cur); });
+  return c;
 }
 
-void GpuBackend::cost_by_type(double* out) { impl_->sys.cost_by_type(out); }
+void GpuBackend::cost_by_type(double* out) {
+  if (!impl_->points_dev) return impl_->sys.cost_by_type(out);
+  impl_->dev->scoped([&] {
+    impl_->res_cur_valid = true;
+    impl_->sys.cost_by_type(out, impl_->points_dev->cost(false, impl_->sys.cur.poses, impl_->sys.cur.intr));
+  });
+}
 
 void GpuBackend::linearize(bool compute_scaling) {
   impl_->dev->scoped([&] { impl_->linearize(compute_scaling); });
@@ -1259,7 +1422,12 @@ void GpuBackend::linearize(bool compute_scaling) {
 
 double GpuBackend::gradient_max_norm() const { return impl_->gmax; }
 
-double GpuBackend::parameter_norm() const { return impl_->sys.parameter_norm(); }
+double GpuBackend::parameter_norm() const {
+  if (!impl_->points_dev) return impl_->sys.parameter_norm();
+  double p = 0;
+  impl_->dev->scoped([&] { p = impl_->points_dev->norm2(); });
+  return std::sqrt(impl_->sys.camera_norm2() + p);
+}
 
 StepResult GpuBackend::compute_step(double radius, double eta, int min_linear_iterations, int max_linear_iterations) {
   StepResult out;
@@ -1268,15 +1436,19 @@ StepResult GpuBackend::compute_step(double radius, double eta, int min_linear_it
 }
 
 bool GpuBackend::candidate_cost(double* cost) {
-  *cost = impl_->cost_of(impl_->sys.cand, impl_->res_cand);
+  impl_->dev->scoped([&] { *cost = impl_->cost_of(impl_->sys.cand, impl_->res_cand); });
   return std::isfinite(*cost);
 }
 
 void GpuBackend::accept_candidate() {
   impl_->sys.cur.swap(impl_->sys.cand);
   impl_->res_cur.swap(impl_->res_cand);
+  if (impl_->points_dev) impl_->points_dev->accept();
 }
 
-void GpuBackend::write_back(Problem& problem) const { impl_->sys.write_back(problem); }
+void GpuBackend::write_back(Problem& problem) const {
+  impl_->dev->scoped([&] { impl_->sync_points(); });
+  impl_->sys.write_back(problem);
+}
 
 }  // namespace jba::gpu

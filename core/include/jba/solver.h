@@ -92,7 +92,7 @@ enum class LinearSolverType {
   // A: the reduced camera system applied implicitly, preconditioned conjugate
   // gradients, preconditioner its camera blocks (Ceres's ITERATIVE_SCHUR with
   // SCHUR_JACOBI). Where it pays, the same iterations run on the system formed as a
-  // block-sparse matrix (D172, D174; not on CUDA). Every backend.
+  // block-sparse matrix (D172, D174, D176). Every backend.
   IterativeSchur,
   // B: the reduced camera system formed and factorized by sparse Cholesky (Ceres's
   // SPARSE_SCHUR): exact steps, so fewer and dearer iterations. GPU backends only:

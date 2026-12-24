@@ -4,7 +4,7 @@
 |---|---|---|---|
 | `Backend.CPU` | everywhere | double | ITERATIVE_SCHUR |
 | `Backend.METAL` | macOS on Apple Silicon (`just-ba`) | single on the GPU | ITERATIVE_SCHUR, SPARSE_SCHUR (Accelerate) |
-| `Backend.CUDA` | NVIDIA GPUs (`just-ba-cu12`, `just-ba-cu13`) | single on the GPU | ITERATIVE_SCHUR, SPARSE_SCHUR (cuDSS) |
+| `Backend.CUDA` | NVIDIA GPUs (`just-ba-cu12`, `just-ba-cu13`) | single on the GPU; double there for costs and points | ITERATIVE_SCHUR, SPARSE_SCHUR (cuDSS) |
 
 Choose one with `SolverOptions.backend` (or `RefineOptions.solver.backend`).
 `backend_available(kind)` says whether the build has the backend and the machine

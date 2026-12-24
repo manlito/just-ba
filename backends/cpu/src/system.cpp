@@ -653,9 +653,11 @@ double System::depth_cost(const Params& P) {
   });
 }
 
-void System::cost_by_type(double* out) {
+void System::cost_by_type(double* out) { cost_by_type(out, reprojection_cost(cur.poses, cur.points, cur.intr)); }
+
+void System::cost_by_type(double* out, double reprojection) {
   for (std::size_t ty = 0; ty < kNumLossTypes; ++ty) out[ty] = 0;
-  out[kLossReprojection] = reprojection_cost(cur.poses, cur.points, cur.intr);
+  out[kLossReprojection] = reprojection;
   if (has_depth) out[kLossDepth] += depth_cost(cur);
   for (const FactorSet& fs : fsets) {
     for (std::size_t f = 0; f < fs.count; ++f) {
@@ -812,7 +814,33 @@ void System::obs_range(const FBlock& fb, std::size_t& q0, std::size_t& q1, const
 template <typename T>
 double System::retract(const T* dx_f, const T* dx_e) {
   // Candidate: unscale the step and retract.
-  cand = cur;
+  cand.points = cur.points;
+  double sq = retract_cameras(dx_f);
+  for (std::size_t j = 0; j < point_off.size(); ++j) {
+    const int e = point_off[j];
+    if (e < 0) continue;
+    for (int c = 0; c < 3; ++c) {
+      // Two statements on purpose: one expression would let the compiler fuse the
+      // multiply and add, which changes rounding and with it the iteration history.
+      const double d = e_scale[e + c] * dx_e[e + c];
+      cand.points[3 * j + c] += d;
+    }
+    for (int c = 0; c < 3; ++c) {
+      const double d = cand.points[3 * j + c] - cur.points[3 * j + c];
+      sq += d * d;
+    }
+  }
+  return std::sqrt(sq);
+}
+
+template <typename T>
+double System::retract_cameras(const T* dx_f) {
+  cand.poses = cur.poses;
+  cand.intr = cur.intr;
+  cand.sets = cur.sets;
+  cand.depth = cur.depth;
+  cand.groups = cur.groups;
+  std::copy_n(cur.frame, 4, cand.frame);
   // The step norm is taken in stored coordinates (candidate minus current, the
   // quaternion included), as Ceres does for its parameter tolerance (D62).
   double sq = 0;
@@ -880,22 +908,12 @@ double System::retract(const T* dx_f, const T* dx_e) {
       }
     }
   }
-  for (std::size_t j = 0; j < point_off.size(); ++j) {
-    const int e = point_off[j];
-    if (e < 0) continue;
-    for (int c = 0; c < 3; ++c) {
-      // Two statements on purpose: one expression would let the compiler fuse the
-      // multiply and add, which changes rounding and with it the iteration history.
-      const double d = e_scale[e + c] * dx_e[e + c];
-      cand.points[3 * j + c] += d;
-    }
-    add_difference(&cand.points[3 * j], &cur.points[3 * j], 3);
-  }
-  return std::sqrt(sq);
+  return sq;
 }
 
 template double System::retract<double>(const double*, const double*);
 template double System::retract<float>(const float*, const float*);
+template double System::retract_cameras<float>(const float*);
 
 std::vector<char> System::free_columns() const {
   std::vector<char> free(nf, 1);
@@ -912,6 +930,15 @@ std::vector<char> System::free_columns() const {
 }
 
 double System::parameter_norm() const {
+  double s = camera_norm2();
+  for (std::size_t j = 0; j < point_off.size(); ++j) {
+    if (point_off[j] < 0) continue;
+    for (int a = 0; a < 3; ++a) s += cur.points[3 * j + a] * cur.points[3 * j + a];
+  }
+  return std::sqrt(s);
+}
+
+double System::camera_norm2() const {
   double s = 0;
   for (const FBlock& fb : fblocks) {
     const auto idx = static_cast<std::size_t>(fb.index);
@@ -928,11 +955,7 @@ double System::parameter_norm() const {
     }
     for (int a = 0; a < n; ++a) s += v[a] * v[a];
   }
-  for (std::size_t j = 0; j < point_off.size(); ++j) {
-    if (point_off[j] < 0) continue;
-    for (int a = 0; a < 3; ++a) s += cur.points[3 * j + a] * cur.points[3 * j + a];
-  }
-  return std::sqrt(s);
+  return s;
 }
 
 void System::write_back(Problem& problem) const {

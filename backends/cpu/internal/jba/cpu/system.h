@@ -265,6 +265,8 @@ struct System {
   // Costs in double: the total at P, and by residual type at the current parameters.
   double cost_of(const Params& P);
   void cost_by_type(double* out);
+  // The same, with the reprojection cost already known.
+  void cost_by_type(double* out, double reprojection);
   double reprojection_cost(const std::vector<double>& P, const std::vector<double>& X, const std::vector<double>& K);
   double depth_cost(const Params& P);
   double factor_cost(const FactorSet& fs, const Params& P);
@@ -287,8 +289,12 @@ struct System {
   // tangent coordinates). Returns the step norm in stored coordinates (D62).
   template <typename T>
   double retract(const T* dx_f, const T* dx_e);
+  // Its cameras' part: every candidate parameter but the points; the squared norm.
+  template <typename T>
+  double retract_cameras(const T* dx_f);
 
   double parameter_norm() const;
+  double camera_norm2() const;  // the cameras' part of its square
   // Free columns: those of variable blocks that are not held (masks).
   std::vector<char> free_columns() const;
   // Copies the current parameters into `problem`.
@@ -315,5 +321,6 @@ struct System {
 
 extern template double System::retract<double>(const double*, const double*);
 extern template double System::retract<float>(const float*, const float*);
+extern template double System::retract_cameras<float>(const float*);
 
 }  // namespace jba::cpu

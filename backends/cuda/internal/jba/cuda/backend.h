@@ -19,7 +19,8 @@ std::string device_name();
 // CUDA backend (milestone 5): the shared GPU host logic (jba/gpu/backend.h, D96) on
 // the calling thread's current CUDA device (cudaSetDevice before the solve picks
 // another; the thread's device is restored after each call). The kernels are the
-// shared source compiled by nvcc. Needs the CUDA runtime, linked statically, and with
+// shared source compiled by nvcc; the points' side, strategy B's tile lists and the
+// conjugate gradients on the formed matrix run on the device too (D175, D176). Needs the CUDA runtime, linked statically, and with
 // sparse_schur cuDSS, which loads cuBLAS and NVRTC.
 //
 // Throws std::runtime_error when no CUDA device is present or a kernel fails.
