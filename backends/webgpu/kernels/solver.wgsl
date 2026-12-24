@@ -15,7 +15,8 @@
 // Kernels are functions `<name>_body(gid, group, lid)`; the host appends one entry
 // point per kernel with its group size and the 2-D grid that WebGPU's 65,535 groups
 // per dimension need. The six linearize kernels are kernels/linearize.wgsl,
-// instantiated by the host per camera model.
+// instantiated by the host per camera model; tile_sums with a fixed shape is
+// kernels/tile_sums.wgsl, instantiated per shape.
 //
 // WGSL may assume there are no NaNs or infinities, so finiteness is tested on the
 // bits. A barrier must be reached by every thread of a group: kernels that stop early
@@ -807,8 +808,8 @@ fn obs_schur_g_body(gid: u32, group: u32, lid: u32) {
 }
 
 // One thread's sums over a tile chunk's entries i, i + T, ... (solver.inc's
-// tile_sums, without its compile-time shapes: 6 x 6 is tile_sums66 below, 6 x 4 and
-// 4 x 4 take this one, with the same additions in the same order).
+// tile_sums<0, 0>, for the shapes not listed in schur_tiles_body; those are
+// kernels/tile_sums.wgsl).
 fn tile_sums(e0: u32, e1: u32, i: u32, na: i32, nb: i32) -> array<f32, 64> {
   var acc: array<f32, 64>;
   for (var e = e0 + i; e < e1; e += kTileThreads) {
@@ -870,77 +871,6 @@ fn tile_sums(e0: u32, e1: u32, i: u32, na: i32, nb: i32) -> array<f32, 64> {
   return acc;
 }
 
-// The 6 x 6 case (pose by pose) with its shape fixed, as solver.inc's tile_sums<6, 6>:
-// constant loop bounds, so the sums can stay in registers. The same additions in the
-// same order as tile_sums.
-fn tile_sums66(e0: u32, e1: u32, i: u32) -> array<f32, 36> {
-  var acc: array<f32, 36>;
-  for (var e = e0 + i; e < e1; e += kTileThreads) {
-    let ka = ldu(a.entries + 3u * e);
-    let kb = ldu(a.entries + 3u * e + 1u);
-    let info = ldu(a.entries + 3u * e + 2u);
-    let ra = i32(info & 3u);
-    let rb = i32((info >> 2u) & 3u);
-    if (((info >> 4u) & 1u) != 0u) {
-      var F = factor(ka);
-      let J = at(a.fJ, F.joff);
-      let ba = F.base[ra];
-      let bb = F.base[rb];
-      for (var row = 0; row < F.rows; row++) {
-        for (var x = 0; x < 6; x++) {
-          for (var y = 0; y < 6; y++) {
-            acc[x * 6 + y] += ld(at(J, row * F.cols + ba + x)) * ld(at(J, row * F.cols + bb + y));
-          }
-        }
-      }
-      continue;
-    }
-    let kinds = array<i32, 3>(kPose, kIntrinsics, kDepth);
-    let a0 = select(0, 2, ra == 2);
-    let b0 = select(0, 2, rb == 2);
-    if (((info >> 5u) & 1u) != 0u) {
-      let k = select(ldu(a.img_list + ka), ldu(a.ib_list + ka), ra == 1);
-      var oa = rows_of(kinds[ra], k, false);
-      var ob = rows_of(kinds[rb], k, false);
-      for (var row = max(a0, b0); row < min(oa.n, ob.n); row++) {
-        for (var x = 0; x < 6; x++) {
-          for (var y = 0; y < 6; y++) { acc[x * 6 + y] += oa.J[row][x] * ob.J[row][y]; }
-        }
-      }
-    }
-    // No camera model has 6 parameters today, so a 6 x 6 tile is pose by pose and
-    // this never runs; it keeps the shape complete, as solver.inc's template is.
-    if (((info >> 7u) & 1u) != 0u) {  // the own terms of the intrinsics run that ka starts
-      let k0 = ldu(a.ib_list + ka);
-      for (var q = ka; q < a.nobs; q++) {
-        let k = ldu(a.ib_list + q);
-        if (ldi(a.o_pt + k) != ldi(a.o_pt + k0) || ldi(a.o_intr + k) != ldi(a.o_intr + k0)) { break; }
-        var o = rows_of(kIntrinsics, k, false);
-        for (var row = 0; row < o.n; row++) {
-          for (var x = 0; x < 6; x++) {
-            for (var y = 0; y < 6; y++) { acc[x * 6 + y] += o.J[row][x] * o.J[row][y]; }
-          }
-        }
-      }
-    }
-    if (((info >> 6u) & 1u) == 0u) { continue; }
-    let G = a.Go + schur_e_offset(ra, ka);
-    let Eb = a.Eo + schur_e_offset(rb, kb);
-    var g: array<f32, 18>;
-    var eb: array<f32, 18>;
-    for (var c = 0u; c < 18u; c++) {
-      g[c] = ld(G + c);
-      eb[c] = ld(Eb + c);
-    }
-    for (var x = 0; x < 6; x++) {
-      for (var y = 0; y < 6; y++) {
-        acc[x * 6 + y] -= g[3 * x] * eb[3 * y] + g[3 * x + 1] * eb[3 * y + 1] + g[3 * x + 2] * eb[3 * y + 2];
-      }
-    }
-  }
-  return acc;
-}
-
 fn schur_tiles_body(gid: u32, group: u32, lid: u32) {
   let tc = group;
   let i = lid;
@@ -954,11 +884,45 @@ fn schur_tiles_body(gid: u32, group: u32, lid: u32) {
   let nb = fblock(tb).size;
   let nv = u32(na * nb);
   var acc: array<f32, 64>;
-  if (na == 6 && nb == 6) {
-    let a66 = tile_sums66(e0, e1, i);
-    for (var c = 0u; c < 36u; c++) { acc[c] = a66[c]; }
-  } else {
-    acc = tile_sums(e0, e1, i, na, nb);
+  // The shapes of kTileShapes (backend.cpp).
+  switch (na * 10 + nb) {
+    case 66: {
+      let v = tile_sums_6_6(e0, e1, i);
+      for (var c = 0u; c < 36u; c++) { acc[c] = v[c]; }
+    }
+    case 65: {
+      let v = tile_sums_6_5(e0, e1, i);
+      for (var c = 0u; c < 30u; c++) { acc[c] = v[c]; }
+    }
+    case 55: {
+      let v = tile_sums_5_5(e0, e1, i);
+      for (var c = 0u; c < 25u; c++) { acc[c] = v[c]; }
+    }
+    case 64: {
+      let v = tile_sums_6_4(e0, e1, i);
+      for (var c = 0u; c < 24u; c++) { acc[c] = v[c]; }
+    }
+    case 44: {
+      let v = tile_sums_4_4(e0, e1, i);
+      for (var c = 0u; c < 16u; c++) { acc[c] = v[c]; }
+    }
+    case 68: {
+      let v = tile_sums_6_8(e0, e1, i);
+      for (var c = 0u; c < 48u; c++) { acc[c] = v[c]; }
+    }
+    case 88: {
+      let v = tile_sums_8_8(e0, e1, i);
+      for (var c = 0u; c < 64u; c++) { acc[c] = v[c]; }
+    }
+    case 63: {
+      let v = tile_sums_6_3(e0, e1, i);
+      for (var c = 0u; c < 18u; c++) { acc[c] = v[c]; }
+    }
+    case 33: {
+      let v = tile_sums_3_3(e0, e1, i);
+      for (var c = 0u; c < 9u; c++) { acc[c] = v[c]; }
+    }
+    default: { acc = tile_sums(e0, e1, i, na, nb); }
   }
   for (var c = 0u; c < nv; c++) { gbuf[c * kTileThreads + i] = acc[c]; }
   workgroupBarrier();

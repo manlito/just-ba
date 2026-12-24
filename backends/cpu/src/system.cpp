@@ -185,28 +185,42 @@ System::System(const Problem& p, const SolverOptions& o, const Gauge& gauge)
 
   // Observations in point-major order.
   nobs = p.num_observations();
+  const auto before = [&](std::size_t a, std::size_t b) {
+    return p.obs_point[a] != p.obs_point[b] ? p.obs_point[a] < p.obs_point[b] : p.obs_image[a] < p.obs_image[b];
+  };
   std::vector<std::size_t> order(nobs);
   std::iota(order.begin(), order.end(), std::size_t(0));
-  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-    if (p.obs_point[a] != p.obs_point[b]) return p.obs_point[a] < p.obs_point[b];
-    return p.obs_image[a] < p.obs_image[b];
-  });
+  if (!std::is_sorted(order.begin(), order.end(), before)) {
+    // By image, then by point, each keeping the order it finds: the two keys' stable
+    // sort without comparisons.
+    const auto counting_sort = [&](const std::vector<std::int32_t>& key, std::size_t n_keys) {
+      std::vector<std::size_t> at(n_keys + 1, 0), next(nobs);
+      for (const auto k : key) ++at[static_cast<std::size_t>(k) + 1];
+      std::partial_sum(at.begin(), at.end(), at.begin());
+      for (const std::size_t k : order) next[at[static_cast<std::size_t>(key[k])]++] = k;
+      order.swap(next);
+    };
+    counting_sort(p.obs_image, n_img);
+    counting_sort(p.obs_point, n_pts);
+  }
   o_img.resize(nobs);
   o_pt.resize(nobs);
   o_xy.resize(2 * nobs);
   o_w.resize(nobs);
   o_pose.resize(nobs);
   o_intr.resize(nobs);
-  for (std::size_t k = 0; k < nobs; ++k) {
-    const std::size_t s = order[k];
-    o_img[k] = p.obs_image[s];
-    o_pt[k] = p.obs_point[s];
-    o_xy[2 * k] = p.obs_xy[2 * s];
-    o_xy[2 * k + 1] = p.obs_xy[2 * s + 1];
-    o_w[k] = p.obs_sigma.empty() ? 1.0 : 1.0 / p.obs_sigma[s];
-    o_pose[k] = pose_off[o_img[k]];
-    o_intr[k] = intr_off[image_block[o_img[k]]];
-  }
+  pool.parallel_for(nobs, [&](std::size_t k0, std::size_t k1) {
+    for (std::size_t k = k0; k < k1; ++k) {
+      const std::size_t s = order[k];
+      o_img[k] = p.obs_image[s];
+      o_pt[k] = p.obs_point[s];
+      o_xy[2 * k] = p.obs_xy[2 * s];
+      o_xy[2 * k + 1] = p.obs_xy[2 * s + 1];
+      o_w[k] = p.obs_sigma.empty() ? 1.0 : 1.0 / p.obs_sigma[s];
+      o_pose[k] = pose_off[o_img[k]];
+      o_intr[k] = intr_off[image_block[o_img[k]]];
+    }
+  });
   if (has_depth) {
     o_d.assign(nobs, 0);
     o_dw.assign(nobs, 0);
@@ -639,9 +653,11 @@ double System::depth_cost(const Params& P) {
   });
 }
 
-void System::cost_by_type(double* out) {
+void System::cost_by_type(double* out) { cost_by_type(out, reprojection_cost(cur.poses, cur.points, cur.intr)); }
+
+void System::cost_by_type(double* out, double reprojection) {
   for (std::size_t ty = 0; ty < kNumLossTypes; ++ty) out[ty] = 0;
-  out[kLossReprojection] = reprojection_cost(cur.poses, cur.points, cur.intr);
+  out[kLossReprojection] = reprojection;
   if (has_depth) out[kLossDepth] += depth_cost(cur);
   for (const FactorSet& fs : fsets) {
     for (std::size_t f = 0; f < fs.count; ++f) {
@@ -798,7 +814,33 @@ void System::obs_range(const FBlock& fb, std::size_t& q0, std::size_t& q1, const
 template <typename T>
 double System::retract(const T* dx_f, const T* dx_e) {
   // Candidate: unscale the step and retract.
-  cand = cur;
+  cand.points = cur.points;
+  double sq = retract_cameras(dx_f);
+  for (std::size_t j = 0; j < point_off.size(); ++j) {
+    const int e = point_off[j];
+    if (e < 0) continue;
+    for (int c = 0; c < 3; ++c) {
+      // Two statements on purpose: one expression would let the compiler fuse the
+      // multiply and add, which changes rounding and with it the iteration history.
+      const double d = e_scale[e + c] * dx_e[e + c];
+      cand.points[3 * j + c] += d;
+    }
+    for (int c = 0; c < 3; ++c) {
+      const double d = cand.points[3 * j + c] - cur.points[3 * j + c];
+      sq += d * d;
+    }
+  }
+  return std::sqrt(sq);
+}
+
+template <typename T>
+double System::retract_cameras(const T* dx_f) {
+  cand.poses = cur.poses;
+  cand.intr = cur.intr;
+  cand.sets = cur.sets;
+  cand.depth = cur.depth;
+  cand.groups = cur.groups;
+  std::copy_n(cur.frame, 4, cand.frame);
   // The step norm is taken in stored coordinates (candidate minus current, the
   // quaternion included), as Ceres does for its parameter tolerance (D62).
   double sq = 0;
@@ -866,22 +908,12 @@ double System::retract(const T* dx_f, const T* dx_e) {
       }
     }
   }
-  for (std::size_t j = 0; j < point_off.size(); ++j) {
-    const int e = point_off[j];
-    if (e < 0) continue;
-    for (int c = 0; c < 3; ++c) {
-      // Two statements on purpose: one expression would let the compiler fuse the
-      // multiply and add, which changes rounding and with it the iteration history.
-      const double d = e_scale[e + c] * dx_e[e + c];
-      cand.points[3 * j + c] += d;
-    }
-    add_difference(&cand.points[3 * j], &cur.points[3 * j], 3);
-  }
-  return std::sqrt(sq);
+  return sq;
 }
 
 template double System::retract<double>(const double*, const double*);
 template double System::retract<float>(const float*, const float*);
+template double System::retract_cameras<float>(const float*);
 
 std::vector<char> System::free_columns() const {
   std::vector<char> free(nf, 1);
@@ -898,6 +930,15 @@ std::vector<char> System::free_columns() const {
 }
 
 double System::parameter_norm() const {
+  double s = camera_norm2();
+  for (std::size_t j = 0; j < point_off.size(); ++j) {
+    if (point_off[j] < 0) continue;
+    for (int a = 0; a < 3; ++a) s += cur.points[3 * j + a] * cur.points[3 * j + a];
+  }
+  return std::sqrt(s);
+}
+
+double System::camera_norm2() const {
   double s = 0;
   for (const FBlock& fb : fblocks) {
     const auto idx = static_cast<std::size_t>(fb.index);
@@ -914,11 +955,7 @@ double System::parameter_norm() const {
     }
     for (int a = 0; a < n; ++a) s += v[a] * v[a];
   }
-  for (std::size_t j = 0; j < point_off.size(); ++j) {
-    if (point_off[j] < 0) continue;
-    for (int a = 0; a < 3; ++a) s += cur.points[3 * j + a] * cur.points[3 * j + a];
-  }
-  return std::sqrt(s);
+  return s;
 }
 
 void System::write_back(Problem& problem) const {

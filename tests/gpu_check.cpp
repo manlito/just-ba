@@ -6,7 +6,7 @@
 //                 [--max-cost-diff X] [--max-centre-diff X] [--max-rotation-diff X] [--no-repeat]
 //                 [--linear-solver auto|iterative_schur|sparse_schur] [--expect-fallback]
 //                 [--fail-factorizations N] [--fail-solver N] [--fail-factorization-oom]
-//                 [--fail-direct-setup]
+//                 [--fail-direct-setup] [--expect-matrix] [--reject-matrices N]
 //                 [--expect-solver iterative_schur|sparse_schur] [--expect-error]
 //
 // Solves with the CPU and the GPU backend (default metal) from the same start and
@@ -25,6 +25,8 @@
 // matrix that is not positive definite, --fail-solver N a failure of the solver
 // itself (three in a row are an error), --fail-factorization-oom the first one report
 // that it ran out of memory, --fail-direct-setup strategy B's set-up throw DoesNotFit.
+// --reject-matrices N makes iterative_schur take the implicit product for N steps whose
+// matrix it formed (D174); --expect-matrix wants at least one step solved with one.
 // With --expect-error the GPU solve must throw (sparse_schur asked for and not
 // fitting), and nothing else is checked.
 // Document 05 asks for 1e-3 in cost in single precision; the defaults are what the
@@ -90,7 +92,8 @@ int main(int argc, char** argv) {
     o.parameter_tolerance = 1e-12;
     double max_cost = 1e-6, max_centre = 1e-4, max_rotation = 1e-4;
     bool repeat = true, expect_fallback = false, fail_oom = false, fail_setup = false, expect_error = false;
-    int fail_factorizations = 0, fail_solver = 0;
+    bool expect_matrix = false;
+    int fail_factorizations = 0, fail_solver = 0, reject_matrices = 0;
     std::string expect_solver;
     jba::LinearSolverType gpu_solver = jba::LinearSolverType::IterativeSchur;  // the flag's default
     for (int a = 2; a < argc; ++a) {
@@ -100,8 +103,9 @@ int main(int argc, char** argv) {
         continue;
       }
       if (key == "--expect-fallback" || key == "--fail-factorization-oom" || key == "--fail-direct-setup" ||
-          key == "--expect-error") {
-        (key == "--expect-fallback" ? expect_fallback
+          key == "--expect-error" || key == "--expect-matrix") {
+        (key == "--expect-matrix"             ? expect_matrix
+         : key == "--expect-fallback" ? expect_fallback
          : key == "--fail-factorization-oom" ? fail_oom
          : key == "--fail-direct-setup"      ? fail_setup
                                              : expect_error) = true;
@@ -122,6 +126,7 @@ int main(int argc, char** argv) {
       else if (key == "--parameter-tolerance") o.parameter_tolerance = std::stod(val);
       else if (key == "--fail-factorizations") fail_factorizations = std::stoi(val);
       else if (key == "--fail-solver") fail_solver = std::stoi(val);
+      else if (key == "--reject-matrices") reject_matrices = std::stoi(val);
       else if (key == "--expect-solver") expect_solver = val;
       else if (key == "--max-cost-diff") max_cost = std::stod(val);
       else if (key == "--max-centre-diff") max_centre = std::stod(val);
@@ -156,6 +161,7 @@ int main(int argc, char** argv) {
         else if (fail_solver > 0) jba::gpu::testing::fail_factorizations(fail_solver, jba::gpu::FactorStatus::Failed);
         else jba::gpu::testing::fail_factorizations(fail_factorizations, jba::gpu::FactorStatus::NotPositiveDefinite);
         jba::gpu::testing::fail_direct_setup(fail_setup);
+        jba::gpu::testing::reject_matrices(reject_matrices);
       }
       const auto t0 = std::chrono::steady_clock::now();
       const jba::SolverSummary s = jba::solve(p, opts);
@@ -177,6 +183,7 @@ int main(int argc, char** argv) {
     }
     const jba::SolverSummary sc = run(jba::BackendKind::Cpu, cpu, t_cpu);
     const jba::SolverSummary sg = run(backend, gpu, t_gpu);
+    const int matrix_steps = jba::gpu::testing::matrix_steps();
 
     const double cost_diff = std::abs(sg.final_cost - sc.final_cost) / std::max(sc.final_cost, 1e-300);
     // Scene scale: RMS distance of the camera centres from their mean.
@@ -216,7 +223,7 @@ int main(int argc, char** argv) {
     const int fallback_steps = sg.linear_solver_fallbacks;
     const std::string used(jba::linear_solver_name(sg.linear_solver));
 
-    const bool ok = (!expect_fallback || fallback_steps > 0) && (expect_solver.empty() || used == expect_solver) &&
+    const bool ok = (!expect_matrix || matrix_steps > 0) && (!expect_fallback || fallback_steps > 0) && (expect_solver.empty() || used == expect_solver) &&
                     cost_diff <= max_cost &&
                     (max_centre == 0 || centre_diff <= max_centre) &&
                     (max_rotation == 0 || rotation_diff <= max_rotation) && identical &&
@@ -225,10 +232,10 @@ int main(int argc, char** argv) {
         "{\"problem\": \"%s\", \"backend\": \"%s\", \"cpu_cost\": %.12g, \"gpu_cost\": %.12g, \"cost_diff\": %.3g, "
         "\"centre_diff\": %.3g, \"rotation_diff\": %.3g, \"cpu_iterations\": %d, \"gpu_iterations\": %d, "
         "\"gpu_termination\": \"%s\", \"gpu_message\": \"%s\", \"repeatable\": %s, \"cpu_seconds\": %.3f, "
-        "\"gpu_seconds\": %.3f, \"gpu_linear_solver\": \"%s\", \"fallback_steps\": %d, \"ok\": %s}\n",
+        "\"gpu_seconds\": %.3f, \"gpu_linear_solver\": \"%s\", \"fallback_steps\": %d, \"matrix_steps\": %d, \"ok\": %s}\n",
         path.c_str(), std::string(jba::backend_name(backend)).c_str(), sc.final_cost, sg.final_cost, cost_diff, centre_diff, rotation_diff, sc.iterations,
         sg.iterations, std::string(jba::termination_name(sg.termination)).c_str(), sg.message.c_str(),
-        repeat ? (identical ? "true" : "false") : "null", t_cpu, t_gpu, used.c_str(), fallback_steps,
+        repeat ? (identical ? "true" : "false") : "null", t_cpu, t_gpu, used.c_str(), fallback_steps, matrix_steps,
         ok ? "true" : "false");
     return ok ? 0 : 1;
   } catch (const std::exception& e) {

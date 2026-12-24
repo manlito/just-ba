@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
@@ -27,6 +29,7 @@
 extern const char* const kJbaWgslReprojection;
 extern const char* const kJbaWgslSolver;
 extern const char* const kJbaWgslLinearize;
+extern const char* const kJbaWgslTileSums;
 
 namespace jba::webgpu {
 namespace {
@@ -80,6 +83,10 @@ std::uint32_t group_size(Kernel k) {
   return kThreads;  // Reduce and BlockGather are 256 as well
 }
 
+// The tile shapes with a kernel of their own (solver.wgsl, schur_tiles_body): poses and
+// each camera model's intrinsics.
+constexpr int kTileShapes[][2] = {{6, 6}, {6, 5}, {5, 5}, {6, 4}, {4, 4}, {6, 8}, {8, 8}, {6, 3}, {3, 3}};
+
 // The whole WGSL module: generated residuals, the kernels, one linearize per camera
 // model, and an entry point per kernel.
 std::string module_source() {
@@ -89,6 +96,8 @@ std::string module_source() {
                                                 {"radial", 5},         {"opencv", 8},  {"opencv_fisheye", 8}};
   for (const auto& [name, np] : models)
     src += replace_all(replace_all(kJbaWgslLinearize, "$MODEL", name), "$NP", std::to_string(np));
+  for (const auto& [na, nb] : kTileShapes)
+    src += replace_all(replace_all(kJbaWgslTileSums, "$NA", std::to_string(na)), "$NB", std::to_string(nb));
   for (std::size_t k = 0; k < kKernelCount; ++k) {
     const std::string n = kKernelNames[k];
     const std::string w = std::to_string(group_size(static_cast<Kernel>(k)));
@@ -116,7 +125,13 @@ struct Context {
   std::string name;
   WGPUBindGroupLayout bgl = nullptr;
   WGPUPipelineLayout layout = nullptr;
-  WGPUComputePipeline pipelines[kKernelCount] = {};
+  WGPUShaderModule module = nullptr;
+  // Compiled side by side from the start of the process on; pipeline() waits for one.
+  struct Pipeline {
+    WGPUComputePipeline handle = nullptr;
+    WGPUFuture future = {};
+    std::string error;
+  } pipelines[kKernelCount];
   std::string error;       // why there is no device
   std::string device_error;  // an uncaptured error since the last check
   double compile_seconds = 0;
@@ -146,11 +161,12 @@ void check_device_error() {
   }
 }
 
-// Validation errors of what f creates, as an exception.
+// Errors of what f creates (validation, unless another kind is asked for), as an
+// exception.
 template <typename F>
-void checked(const std::string& what, F f) {
+void checked(const std::string& what, F f, WGPUErrorFilter filter = WGPUErrorFilter_Validation) {
   Context& c = ctx();
-  wgpuDevicePushErrorScope(c.device, WGPUErrorFilter_Validation);
+  wgpuDevicePushErrorScope(c.device, filter);
   f();
   std::string msg;
   WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
@@ -278,21 +294,37 @@ void create_context() {
   wgsl.code = sv(src);
   WGPUShaderModuleDescriptor mdesc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   mdesc.nextInChain = &wgsl.chain;
-  WGPUShaderModule module = nullptr;
-  checked("kernel compilation failed", [&] { module = wgpuDeviceCreateShaderModule(c.device, &mdesc); });
+  checked("kernel compilation failed", [&] { c.module = wgpuDeviceCreateShaderModule(c.device, &mdesc); });
   for (std::size_t k = 0; k < kKernelCount; ++k) {
     WGPUComputePipelineDescriptor cdesc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     cdesc.layout = c.layout;
-    cdesc.compute.module = module;
+    cdesc.compute.module = c.module;
     cdesc.compute.entryPoint = sv(kKernelNames[k]);
-    checked(std::string("pipeline creation failed: ") + kKernelNames[k],
-            [&] { c.pipelines[k] = wgpuDeviceCreateComputePipeline(c.device, &cdesc); });
+    WGPUCreateComputePipelineAsyncCallbackInfo pcb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+    pcb.mode = WGPUCallbackMode_WaitAnyOnly;
+    pcb.callback = [](WGPUCreatePipelineAsyncStatus st, WGPUComputePipeline made, WGPUStringView m, void* u1, void*) {
+      auto& p = *static_cast<Context::Pipeline*>(u1);
+      if (st == WGPUCreatePipelineAsyncStatus_Success) p.handle = made;
+      else p.error = str(m);
+    };
+    pcb.userdata1 = &c.pipelines[k];
+    c.pipelines[k].future = wgpuDeviceCreateComputePipelineAsync(c.device, &cdesc, pcb);
   }
-  wgpuShaderModuleRelease(module);
   c.compile_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   if (std::getenv("JBA_WEBGPU_VERBOSE"))
-    std::fprintf(stderr, "webgpu: %s, kernels compiled in %.3f s, storage binding up to %llu MiB\n", c.name.c_str(),
+    std::fprintf(stderr, "webgpu: %s, module compiled in %.3f s, storage binding up to %llu MiB\n", c.name.c_str(),
                  c.compile_seconds, static_cast<unsigned long long>(c.limits.maxStorageBufferBindingSize >> 20));
+}
+
+// The pipeline of a kernel, once it is compiled.
+WGPUComputePipeline pipeline(Kernel k) {
+  Context::Pipeline& p = ctx().pipelines[static_cast<int>(k)];
+  if (p.handle == nullptr) {
+    if (p.error.empty()) wait(p.future);
+    if (p.handle == nullptr)
+      fail(std::string("pipeline creation failed: ") + kKernelNames[static_cast<int>(k)] + ": " + p.error);
+  }
+  return p.handle;
 }
 
 Context& context() {
@@ -361,7 +393,8 @@ class AccelerateSolver final : public gpu::DirectSolver {
 
 // ---------------------------------------------------------------------------
 // A solve's device: every buffer a range of one heap, laid out by alloc() and created
-// at bind(), when the host logic has allocated everything.
+// at bind(), when the host logic has allocated everything. A later bind() moves the
+// heap to a larger one with the buffers allocated since.
 
 class WebGpuDevice final : public gpu::Device {
  public:
@@ -371,36 +404,26 @@ class WebGpuDevice final : public gpu::Device {
     // A batch left open by an exception between begin() and finish().
     if (pass_) wgpuComputePassEncoderRelease(pass_);
     if (enc_) wgpuCommandEncoderRelease(enc_);
-    if (bind_group_) wgpuBindGroupRelease(bind_group_);
     report_repeats();
-    if (compare_group_) wgpuBindGroupRelease(compare_group_);
-    if (compare_) wgpuComputePipelineRelease(compare_);
-    for (WGPUBuffer b : {heap_, args_buf_, op_buf_, readback_, backup_, first_, compare_out_})
+    release_bindings();
+    for (WGPUBuffer b : {heap_, readback_})
       if (b) wgpuBufferRelease(b);
   }
 
   std::string name() const override { return "webgpu"; }
 
   Buffer alloc(std::size_t bytes, const void* init, bool host_visible) override {
-    if (heap_ != nullptr) fail("allocation after the heap was created");
-    const std::uint64_t offset = (cursor_ + kAlign - 1) / kAlign * kAlign;
-    const std::uint64_t end = offset + (bytes + 3) / 4 * 4;
-    if (end > limit()) {
-      throw gpu::DoesNotFit("webgpu: the solve needs more than one storage binding holds (" +
-                            std::to_string(end >> 20) + " MiB of " + std::to_string(limit() >> 20) + " MiB)");
-    }
-    Range r;
-    r.offset = offset;
-    r.bytes = (bytes + 3) / 4 * 4;
+    Range& r = add_range(bytes);
     if (host_visible) r.mirror.assign(r.bytes, 0);
-    if (init != nullptr) {
-      if (host_visible) std::memcpy(r.mirror.data(), init, bytes);
-      else r.init.assign(static_cast<const unsigned char*>(init), static_cast<const unsigned char*>(init) + bytes);
-    }
-    cursor_ = end;
-    ranges_.push_back(std::move(r));
-    Range& last = ranges_.back();
-    return {host_visible ? last.mirror.data() : nullptr, offset, bytes};
+    if (init != nullptr) std::memcpy(host_visible ? r.mirror.data() : staging(r), init, bytes);
+    return {host_visible ? r.mirror.data() : nullptr, r.offset, bytes};
+  }
+
+  bool alloc_in_place(std::size_t bytes, Buffer* b, void** values) override {
+    Range& r = add_range(bytes);
+    *values = staging(r);
+    *b = {nullptr, r.offset, bytes};
+    return true;
   }
 
   std::size_t free_memory() const override {
@@ -415,8 +438,11 @@ class WebGpuDevice final : public gpu::Device {
   void to_host(const Buffer& b) override {
     if (b.host == nullptr || b.bytes == 0) return;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c_.device, nullptr);
-    read_back(enc, b.address, b.host, b.bytes);
+    read_back(enc, {{b.address, b.host, b.bytes}});
   }
+
+  bool linearize_scales() const override { return true; }
+  bool forms_matrix() const override { return true; }
 
   void bind(const gpu::Args& args, const Buffer& state) override {
     // The heap, written while mapped at creation: every initial value at once.
@@ -424,18 +450,40 @@ class WebGpuDevice final : public gpu::Device {
     hd.size = std::max<std::uint64_t>(cursor_, 256);
     hd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
     hd.mappedAtCreation = true;
-    checked("heap allocation failed (" + std::to_string(hd.size >> 20) + " MiB)",
-            [&] { heap_ = wgpuDeviceCreateBuffer(c_.device, &hd); });
-    if (heap_ == nullptr) throw gpu::DoesNotFit("webgpu: heap allocation failed");
+    const WGPUBuffer old = heap_;
+    WGPUBuffer grown = nullptr;
+    unsigned char* mapped = nullptr;
+    std::string why;
+    try {
+      const std::string what = "heap allocation failed (" + std::to_string(hd.size >> 20) + " MiB)";
+      checked(what, [&] { checked(what, [&] { grown = wgpuDeviceCreateBuffer(c_.device, &hd); }); },
+              WGPUErrorFilter_OutOfMemory);
+      if (grown != nullptr) mapped = static_cast<unsigned char*>(wgpuBufferGetMappedRange(grown, 0, hd.size));
+      if (mapped == nullptr) why = "webgpu: " + what;
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    if (mapped == nullptr) {  // a solve that has a heap can go on with it
+      if (grown != nullptr) wgpuBufferRelease(grown);
+      throw gpu::DoesNotFit(why);
+    }
+    heap_ = grown;
+    const std::uint64_t old_size = heap_size_;
     heap_size_ = hd.size;
-    auto* mapped = static_cast<unsigned char*>(wgpuBufferGetMappedRange(heap_, 0, hd.size));
-    if (mapped == nullptr) fail("heap not mapped");
-    for (Range& r : ranges_) {
-      if (!r.init.empty()) std::memcpy(mapped + r.offset, r.init.data(), r.init.size());
+    for (; bound_ < ranges_.size(); ++bound_) {
+      Range& r = ranges_[bound_];
+      if (r.init) std::memcpy(mapped + r.offset, r.init.get(), r.bytes);
       else if (!r.mirror.empty()) std::memcpy(mapped + r.offset, r.mirror.data(), r.mirror.size());
-      std::vector<unsigned char>().swap(r.init);
+      r.init.reset();
     }
     wgpuBufferUnmap(heap_);
+    if (old != nullptr) {
+      WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c_.device, nullptr);
+      wgpuCommandEncoderCopyBufferToBuffer(enc, old, 0, heap_, 0, old_size);
+      submit(enc);
+      wgpuBufferRelease(old);
+      release_bindings();
+    }
 
     // Args: layout.h's pointers become word indices.
     std::uint32_t w[kArgPointers + kArgScalars + 1];
@@ -492,7 +540,21 @@ class WebGpuDevice final : public gpu::Device {
     flush_ops();
     WGPUCommandEncoder enc = enc_;
     enc_ = nullptr;
-    read_back(enc, state_.address, state_.host, state_.bytes);
+    read_back(enc, {{state_.address, state_.host, state_.bytes}});
+  }
+
+  // The state and the buffers in one copy and one wait.
+  void finish_and_read(std::initializer_list<const Buffer*> buffers) override {
+    wgpuComputePassEncoderEnd(pass_);
+    wgpuComputePassEncoderRelease(pass_);
+    pass_ = nullptr;
+    flush_ops();
+    WGPUCommandEncoder enc = enc_;
+    enc_ = nullptr;
+    std::vector<Copy> copies{{state_.address, state_.host, state_.bytes}};
+    for (const Buffer* b : buffers)
+      if (b->host != nullptr && b->bytes > 0) copies.push_back({b->address, b->host, b->bytes});
+    read_back(enc, copies);
   }
 
   std::unique_ptr<gpu::DirectSolver> direct_solver() override {
@@ -505,9 +567,55 @@ class WebGpuDevice final : public gpu::Device {
  private:
   struct Range {
     std::uint64_t offset = 0, bytes = 0;
-    std::vector<unsigned char> mirror;  // host side, for host-visible buffers
-    std::vector<unsigned char> init;    // initial values until the heap exists
+    std::vector<unsigned char> mirror;      // host side, for host-visible buffers
+    std::unique_ptr<unsigned char[]> init;  // initial values until the heap holds them
   };
+
+  Range& add_range(std::size_t bytes) {
+    const std::uint64_t offset = (cursor_ + kAlign - 1) / kAlign * kAlign;
+    const std::uint64_t end = offset + (bytes + 3) / 4 * 4;
+    if (end > limit()) {
+      throw gpu::DoesNotFit("webgpu: the solve needs more than one storage binding holds (" +
+                            std::to_string(end >> 20) + " MiB of " + std::to_string(limit() >> 20) + " MiB)");
+    }
+    Range r;
+    r.offset = offset;
+    r.bytes = end - offset;
+    cursor_ = end;
+    ranges_.push_back(std::move(r));
+    return ranges_.back();
+  }
+
+  // Memory for a range's initial values, not cleared but for the last word, which a
+  // length that is no multiple of 4 leaves partly unwritten.
+  static unsigned char* staging(Range& r) {
+    r.init.reset(new unsigned char[r.bytes]);
+    std::memset(r.init.get() + r.bytes - 4, 0, 4);
+    return r.init.get();
+  }
+
+  // Heap bytes to bring to the host.
+  struct Copy {
+    std::uint64_t address;
+    void* host;
+    std::size_t bytes;
+  };
+
+  void submit(WGPUCommandEncoder enc) {
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(c_.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+  }
+
+  // What refers to the heap, or has its size.
+  void release_bindings() {
+    for (WGPUBindGroup* g : {&bind_group_, &compare_group_})
+      if (*g) wgpuBindGroupRelease(std::exchange(*g, nullptr));
+    if (compare_) wgpuComputePipelineRelease(std::exchange(compare_, nullptr));
+    for (WGPUBuffer* b : {&args_buf_, &op_buf_, &backup_, &first_, &compare_out_})
+      if (*b) wgpuBufferRelease(std::exchange(*b, nullptr));
+  }
 
   std::uint64_t limit() const {
     return std::min<std::uint64_t>(c_.limits.maxStorageBufferBindingSize, c_.limits.maxBufferSize);
@@ -561,7 +669,7 @@ class WebGpuDevice final : public gpu::Device {
     std::memcpy(ops_.data() + std::size_t{kOpStride} * nops_, &o, sizeof(o));
     const std::uint32_t dyn = kOpStride * nops_;
     ++nops_;
-    wgpuComputePassEncoderSetPipeline(pass_, c_.pipelines[static_cast<int>(k)]);
+    wgpuComputePassEncoderSetPipeline(pass_, pipeline(k));
     wgpuComputePassEncoderSetBindGroup(pass_, 0, bind_group_, 1, &dyn);
     wgpuComputePassEncoderDispatchWorkgroups(pass_, gx, gy, 1);
     // Experiment (exploration notes): JBA_WEBGPU_SYNC=1 waits after every dispatch.
@@ -601,7 +709,7 @@ class WebGpuDevice final : public gpu::Device {
       else wgpuCommandEncoderCopyBufferToBuffer(enc, backup_, 0, heap_, 0, heap_size_);
       WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
       const std::uint32_t dyn = 0;
-      wgpuComputePassEncoderSetPipeline(pass, c_.pipelines[static_cast<int>(k)]);
+      wgpuComputePassEncoderSetPipeline(pass, pipeline(k));
       wgpuComputePassEncoderSetBindGroup(pass, 0, bind_group_, 1, &dyn);
       wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, 1);
       if (r > 0) {
@@ -622,7 +730,7 @@ class WebGpuDevice final : public gpu::Device {
       const std::uint32_t reset[2] = {0, 0xffffffffu};
       wgpuQueueWriteBuffer(c_.queue, compare_out_, 0, reset, sizeof(reset));
       std::uint32_t got[2] = {};
-      read_back(enc, 0, got, sizeof(got), compare_out_);
+      read_back(enc, {{0, got, sizeof(got)}}, compare_out_);
       if (got[0] > 0) {
         if (s.differed == 0 && !differed) s.first_word = got[1];
         differed = true;
@@ -686,21 +794,23 @@ class WebGpuDevice final : public gpu::Device {
     nops_ = 0;
   }
 
-  // Ends `enc` with a copy of heap bytes [address, address + bytes) to the read-back
-  // buffer, submits it and waits, then copies into `host`.
-  void read_back(WGPUCommandEncoder enc, std::uint64_t address, void* host, std::size_t bytes,
-                 WGPUBuffer from = nullptr) {
-    const std::uint64_t size = (bytes + 3) / 4 * 4;
+  // Ends `enc` with the copies to the read-back buffer, one after the other, submits it
+  // and waits, then copies each to its host side.
+  void read_back(WGPUCommandEncoder enc, const std::vector<Copy>& copies, WGPUBuffer from = nullptr) {
+    std::uint64_t size = 0;
+    for (const Copy& c : copies) size += (c.bytes + 3) / 4 * 4;
     if (readback_size_ < size) {
       if (readback_) wgpuBufferRelease(readback_);
       readback_size_ = std::max<std::uint64_t>(size, 1 << 16);
       readback_ = make_buffer(readback_size_, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
-    wgpuCommandEncoderCopyBufferToBuffer(enc, from ? from : heap_, address, readback_, 0, size);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(c_.queue, 1, &cb);
-    wgpuCommandBufferRelease(cb);
-    wgpuCommandEncoderRelease(enc);
+    std::uint64_t at = 0;
+    for (const Copy& c : copies) {
+      const std::uint64_t n = (c.bytes + 3) / 4 * 4;
+      wgpuCommandEncoderCopyBufferToBuffer(enc, from ? from : heap_, c.address, readback_, at, n);
+      at += n;
+    }
+    submit(enc);
     WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mcb.mode = WGPUCallbackMode_WaitAnyOnly;
     WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
@@ -714,7 +824,11 @@ class WebGpuDevice final : public gpu::Device {
     wait(wgpuBufferMapAsync(readback_, WGPUMapMode_Read, 0, size, mcb));
     // Unmapped before anything can throw, so the next read-back can map it again.
     if (status == WGPUMapAsyncStatus_Success) {
-      std::memcpy(host, wgpuBufferGetConstMappedRange(readback_, 0, size), bytes);
+      const auto* mapped = static_cast<const unsigned char*>(wgpuBufferGetConstMappedRange(readback_, 0, size));
+      for (const Copy& c : copies) {
+        std::memcpy(c.host, mapped, c.bytes);
+        mapped += (c.bytes + 3) / 4 * 4;
+      }
       wgpuBufferUnmap(readback_);
     }
     // Every batch ends here, waiting on the device, which is where Dawn reports
@@ -741,6 +855,7 @@ class WebGpuDevice final : public gpu::Device {
   std::vector<Range> ranges_;  // std::vector of vectors: mirrors keep their addresses on growth
   std::uint64_t cursor_ = kAlign;  // nothing at address 0: it stays the null pointer
   std::uint64_t heap_size_ = 0;
+  std::size_t bound_ = 0;  // ranges_ the heap holds
   // JBA_WEBGPU_REPEAT: the heap before the dispatch and after its first run, the
   // comparison's result, its kernel and binding.
   WGPUBuffer backup_ = nullptr, first_ = nullptr, compare_out_ = nullptr;

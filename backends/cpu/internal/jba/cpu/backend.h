@@ -10,7 +10,8 @@ namespace jba::cpu {
 
 // CPU backend in double precision: the accuracy reference for the others
 // (document 03). Linear solver: implicit Schur complement with preconditioned
-// conjugate gradients; preconditioner = camera blocks of the Schur complement.
+// conjugate gradients, or the same on the complement formed as a block-sparse matrix
+// when that is cheaper (D172); preconditioner = its camera blocks.
 class CpuBackend final : public Backend {
  public:
   // `gauge` lists extra freedoms to hold fixed (see choose_gauge); it may be empty.

@@ -12,7 +12,8 @@ faster than Ceres with Accelerate on the owner's M5 Pro, whole call, D101) done;
 and Windows, the CUDA backend compiled with cuDSS included (2026-11-15). macOS wheels are left to milestone 6's packaging. Milestone 5 (CUDA)
 met its exit on Linux: faster than Ceres, Caspar and bae at equal accuracy on the
 owner's laptop, times of the whole call, venice-52 excepted (document 07); the
-Windows check is outstanding. Results in
+Windows check is outstanding. Since then every backend became faster (December 2026,
+D172 to D176); the comparisons with other libraries were not repeated. Results in
 [07-roadmap.md](07-roadmap.md). Milestones 0 and 1 were reviewed before milestone 2;
 the findings are in [12-review-milestones-0-1.md](12-review-milestones-0-1.md).
 Milestones 3 and 4 were reviewed after milestone 4: the results hold, and the three

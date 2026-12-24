@@ -64,8 +64,9 @@ struct Gauge {
 // Where the solve runs (document 03). The CPU backend works in double and is the
 // reference. The GPU backends, Metal (Apple GPUs) and CUDA (NVIDIA GPUs), do the
 // per-observation work and the linear solve in single precision on the GPU, and
-// every decision (costs, accepting a step) on the host in double; their answers
-// agree with the CPU's within single-precision tolerance, not bit for bit.
+// every decision (costs, accepting a step) in double, on the host or partly on a CUDA
+// GPU (D175); their answers agree with the CPU's within single-precision tolerance,
+// not bit for bit.
 enum class BackendKind {
   Cpu,
   Metal,
@@ -91,7 +92,8 @@ enum class LinearSolverType {
   Auto,
   // A: the reduced camera system applied implicitly, preconditioned conjugate
   // gradients, preconditioner its camera blocks (Ceres's ITERATIVE_SCHUR with
-  // SCHUR_JACOBI). Every backend.
+  // SCHUR_JACOBI). Where it pays, the same iterations run on the system formed as a
+  // block-sparse matrix (D172, D174, D176). Every backend.
   IterativeSchur,
   // B: the reduced camera system formed and factorized by sparse Cholesky (Ceres's
   // SPARSE_SCHUR): exact steps, so fewer and dearer iterations. GPU backends only:

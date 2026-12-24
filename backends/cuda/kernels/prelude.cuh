@@ -19,6 +19,8 @@ namespace jba_generated = jba::cuda_generated;
 #define JBA_BARRIER() __syncthreads()
 #define JBA_SET_BAD(s) atomicExch(&(s).bad, 1)
 #define JBA_GET_BAD(s) atomicAdd(&(s).bad, 0)
+#define JBA_ALL_TILE_SHAPES
+#define JBA_LINEARIZE_SCALES
 
 // Metal's clamp: fmin(fmax(x, lo), hi).
 __device__ inline float clamp(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }

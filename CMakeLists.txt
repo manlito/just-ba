@@ -16,6 +16,9 @@ if(EMSCRIPTEN)
   # Native wasm exceptions (every current browser); the library reports errors by throwing.
   add_compile_options(-fwasm-exceptions)
   add_link_options(-fwasm-exceptions)
+  # 128-bit SIMD (every browser with WebGPU has it): the host side is one thread, and the
+  # conjugate gradients on the formed matrix run there (D174). The same results.
+  add_compile_options(-msimd128)
   set(JBA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(JBA_BUILD_CLI OFF CACHE BOOL "" FORCE)
 endif()

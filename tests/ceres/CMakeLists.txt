@@ -57,8 +57,10 @@ jba_parity_case(intrinsics_prior_per_image
 # truth and toward the start; the mean free of a target; two groups on OPENCV with the
 # principal point tied too; a group of one (the per-block prior with the two variances
 # summed); and a group with fixed members (fixed images keep their blocks used).
+# (The cost is flat enough in this one that the last steps before 1e-12 decide the end
+# point to a few 1e-6; the same for lines_free_radial.)
 jba_parity_case(intrinsics_group
-                "--model RADIAL --per-image-intrinsics --free-intrinsics 5 --intrinsics-groups 1" "--check-parameters")
+                "--model RADIAL --per-image-intrinsics --free-intrinsics 5 --intrinsics-groups 1" "--function-tolerance 1e-14 --check-parameters")
 jba_parity_case(intrinsics_group_at_start
                 "--model RADIAL --per-image-intrinsics --free-intrinsics 5 --intrinsics-groups 1 --intrinsics-group-at-start"
                 "--check-parameters")
@@ -156,7 +158,7 @@ jba_parity_case(lines_global "--model PINHOLE --lines 40 --global-priors" "--che
 jba_parity_case(lines_free_focal "--model PINHOLE --lines 40 --free-intrinsics 1" "--check-parameters")
 jba_parity_case(lines_per_image_free "--model RADIAL --per-image-intrinsics --free-intrinsics 5 --lines 40" "")
 jba_parity_case(lines_free_radial "--model SIMPLE_RADIAL --lines 40 --free-intrinsics 7 --line-outliers 0.1"
-                "--check-parameters")
+                "--function-tolerance 1e-14 --check-parameters")
 jba_parity_case(lines_dof3_free_opencv "--model OPENCV --lines 40 --line-dof 3 --relative-priors 2 --free-intrinsics 7"
                 "--check-parameters")
 # Fisheye with free focal length and principal point converges slowly along a flat

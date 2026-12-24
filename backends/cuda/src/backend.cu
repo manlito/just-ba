@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -22,34 +23,13 @@
 #include "prelude.cuh"
 #include "jba/gpu/layout.h"
 #include "../../gpu/kernels/solver.inc"
+#include "support.h"
 
 namespace jba::cuda {
 namespace {
 
 using gpu::Buffer;
 using gpu::Kernel;
-
-// The text of a CUDA error. cudaGetErrorString can return null: CUDA 13.4's static runtime does for
-// cudaErrorInsufficientDriver (a driver older than the runtime), so the name, then the code, stands in.
-std::string error_text(cudaError_t e) {
-  if (const char* s = cudaGetErrorString(e)) return s;
-  if (const char* s = cudaGetErrorName(e)) return s;
-  return "error " + std::to_string(static_cast<int>(e));
-}
-
-void check(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) throw std::runtime_error(std::string("cuda: ") + what + ": " + error_text(e));
-}
-
-// The same, for an allocation: out of memory is DoesNotFit (LinearSolverType::Auto
-// can then take the iterative solver, D102).
-void check_alloc(cudaError_t e, std::size_t bytes) {
-  if (e == cudaErrorMemoryAllocation) {
-    cudaGetLastError();  // not sticky; clear it
-    throw gpu::DoesNotFit("cuda: out of device memory (allocation of " + std::to_string(bytes) + " bytes)");
-  }
-  check(e, "allocation");
-}
 
 // Runs the kernels on `device` and gives the calling thread its own device back
 // (review of milestone 5, finding 10).
@@ -91,6 +71,20 @@ void check_cudss(cudssStatus_t s, const char* what) {
                                                           std::to_string(static_cast<int>(s)) + ")");
 }
 
+// The matrix's values from the tiles', and the right-hand side; then the solution back
+// in single precision (D175).
+__global__ void take_values(const float* tiles, const unsigned* src, unsigned nnz, const float* b, unsigned n,
+                            double* values, double* rhs) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < nnz) values[i] = static_cast<double>(tiles[src[i]]);
+  if (i < n) rhs[i] = static_cast<double>(b[i]);
+}
+
+__global__ void store_solution(const double* x, unsigned n, float* out) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = static_cast<float>(x[i]);
+}
+
 // Strategy B's factorization on the GPU: cuDSS's sparse Cholesky in double, the
 // analysis (reordering and symbolic factorization) once per solve, deterministic. The
 // lower triangle in compressed columns is the upper triangle in compressed rows.
@@ -127,7 +121,7 @@ class CudssSolver final : public gpu::DirectSolver {
     if (config_ != nullptr) cudssConfigDestroy(config_);
     if (handle_ != nullptr) cudssDestroy(handle_);
     for (void* p : {static_cast<void*>(offsets_), static_cast<void*>(cols_), static_cast<void*>(vals_),
-                    static_cast<void*>(x_), static_cast<void*>(b_)})
+                    static_cast<void*>(x_), static_cast<void*>(b_), static_cast<void*>(src_)})
       if (p != nullptr) cudaFree(p);
     A_ = X_ = B_ = nullptr;
     data_ = nullptr;
@@ -135,6 +129,7 @@ class CudssSolver final : public gpu::DirectSolver {
     handle_ = nullptr;
     offsets_ = cols_ = nullptr;
     vals_ = x_ = b_ = nullptr;
+    src_ = nullptr;
   }
 
  public:
@@ -184,6 +179,43 @@ class CudssSolver final : public gpu::DirectSolver {
     check(cudaMemcpyAsync(vals_, values.data(), nnz_ * sizeof(double), cudaMemcpyHostToDevice, stream_),
           "cudss upload");
     check(cudaMemcpyAsync(b_, rhs.data(), n_ * sizeof(double), cudaMemcpyHostToDevice, stream_), "cudss upload");
+    if (const auto st = execute(); st != gpu::FactorStatus::Solved) return st;
+    check(cudaMemcpyAsync(rhs.data(), x_, n_ * sizeof(double), cudaMemcpyDeviceToHost, stream_), "cudss download");
+    check(cudaStreamSynchronize(stream_), "cudss solve");
+    for (double v : rhs)
+      if (!std::isfinite(v)) return gpu::FactorStatus::NotPositiveDefinite;
+    return gpu::FactorStatus::Solved;
+  }
+
+  bool on_device() const override { return true; }
+
+  void set_sources(const std::vector<std::uint32_t>& src) override {
+    const std::size_t bytes = std::max<std::size_t>(src.size(), 1) * sizeof(unsigned);
+    check_alloc(cudaMalloc(&src_, bytes), bytes);
+    check(cudaMemcpyAsync(src_, src.data(), src.size() * sizeof(unsigned), cudaMemcpyHostToDevice, stream_),
+          "cudss upload");
+  }
+
+  gpu::FactorStatus factor_solve_tiles(const Buffer& tile_vals, const Buffer& b, const Buffer& x) override {
+    const auto groups = [](std::size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); };
+    take_values<<<groups(std::max(nnz_, n_)), kThreads, 0, stream_>>>(
+        device_ptr<float>(tile_vals), src_, static_cast<unsigned>(nnz_), device_ptr<float>(b),
+        static_cast<unsigned>(n_), vals_, b_);
+    check(cudaGetLastError(), "kernel launch");
+    if (const auto st = execute(); st != gpu::FactorStatus::Solved) return st;
+    store_solution<<<groups(n_), kThreads, 0, stream_>>>(x_, static_cast<unsigned>(n_), device_ptr<float>(x));
+    check(cudaMemcpyAsync(x.host, device_ptr(x), n_ * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+          "cudss download");
+    check(cudaStreamSynchronize(stream_), "cudss solve");
+    const float* v = static_cast<const float*>(x.host);
+    for (std::size_t i = 0; i < n_; ++i)
+      if (!std::isfinite(v[i])) return gpu::FactorStatus::NotPositiveDefinite;
+    return gpu::FactorStatus::Solved;
+  }
+
+ private:
+  // Factorizes vals_ and solves b_ into x_, on the stream.
+  gpu::FactorStatus execute() {
     int info = 0;
     check_cudss(cudssDataSet(handle_, data_, CUDSS_DATA_INFO, &info, sizeof(info)), "reset info");
     // A factorization that does not succeed falls back to conjugate gradients for
@@ -202,14 +234,9 @@ class CudssSolver final : public gpu::DirectSolver {
     const cudssStatus_t ss = cudssExecute(handle_, CUDSS_PHASE_SOLVE, config_, data_, A_, X_, B_);
     if (ss == CUDSS_STATUS_ALLOC_FAILED) return gpu::FactorStatus::OutOfMemory;
     if (ss != CUDSS_STATUS_SUCCESS) return gpu::FactorStatus::Failed;
-    check(cudaMemcpyAsync(rhs.data(), x_, n_ * sizeof(double), cudaMemcpyDeviceToHost, stream_), "cudss download");
-    check(cudaStreamSynchronize(stream_), "cudss solve");
-    for (double v : rhs)
-      if (!std::isfinite(v)) return gpu::FactorStatus::NotPositiveDefinite;
     return gpu::FactorStatus::Solved;
   }
 
- private:
   cudaStream_t stream_;
   cudssHandle_t handle_ = nullptr;
   cudssConfig_t config_ = nullptr;
@@ -217,9 +244,50 @@ class CudssSolver final : public gpu::DirectSolver {
   cudssMatrix_t A_ = nullptr, X_ = nullptr, B_ = nullptr;
   int *offsets_ = nullptr, *cols_ = nullptr;
   double *vals_ = nullptr, *x_ = nullptr, *b_ = nullptr;
+  unsigned* src_ = nullptr;
   std::size_t n_ = 0, nnz_ = 0;
 };
 #endif
+
+// Memory taken in slabs that double in size and are freed with the solve: a solve makes
+// about 80 buffers, and a call to the driver for each, and to free it, took longer than
+// a small problem's iterations (D175).
+template <typename Slab>
+class SlabAllocator {
+ public:
+  explicit SlabAllocator(std::size_t first) : next_(first) {}
+
+  char* take(std::size_t bytes) {
+    bytes = (bytes + 255) / 256 * 256;
+    if (bytes > left_) grow(bytes);
+    char* p = at_;
+    at_ += bytes;
+    left_ -= bytes;
+    return p;
+  }
+  std::size_t left() const { return left_; }
+
+ private:
+  static constexpr std::size_t kLargest = std::size_t{128} << 20;
+
+  void grow(std::size_t bytes) {
+    std::size_t size = std::max(bytes, next_);
+    try {
+      slabs_.push_back(std::make_unique<Slab>(size));
+    } catch (const gpu::DoesNotFit&) {
+      if (size == bytes) throw;
+      size = bytes;  // no room for a slab: the buffer alone
+      slabs_.push_back(std::make_unique<Slab>(size));
+    }
+    at_ = slabs_.back()->template at<char>(0);
+    left_ = size;
+    next_ = std::min(2 * next_, kLargest);
+  }
+
+  std::vector<std::unique_ptr<Slab>> slabs_;
+  char* at_ = nullptr;
+  std::size_t left_ = 0, next_;
+};
 
 // Device memory, with a pinned host mirror for the buffers the host reads or writes.
 // One stream; finish() waits for it and copies the state back.
@@ -227,49 +295,88 @@ class CudaDevice final : public gpu::Device {
  public:
   // The calling thread's current device (0 unless the caller chose another).
   CudaDevice() {
-    check(cudaGetDevice(&device_), "no device");
+    check(cudaGetDevice(&device_id_), "no device");
     // An error the caller left unread would otherwise be reported as ours.
     cudaGetLastError();
     check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
   }
 
   ~CudaDevice() override {
-    for (const Buffer& b : buffers_) {
-      cudaFree(reinterpret_cast<void*>(static_cast<std::uintptr_t>(b.address)));
-      if (b.host != nullptr) cudaFreeHost(b.host);
+    // The slabs are freed after this: nothing may still be using them.
+    if (stream_ != nullptr) {
+      cudaStreamSynchronize(stream_);
+      cudaStreamDestroy(stream_);
     }
-    if (stream_ != nullptr) cudaStreamDestroy(stream_);
   }
 
   std::string name() const override { return "cuda"; }
 
+  // Everything on this device's stream: it does not synchronize with the legacy default
+  // stream, whose cudaMemset returns before it is done, so a late memset could otherwise
+  // land on a kernel's output. A copy from pageable memory returns once `init` is read.
   Buffer alloc(std::size_t bytes, const void* init, bool host_visible) override {
-    void* d = nullptr;
-    check_alloc(cudaMalloc(&d, bytes), bytes);
-    Buffer b{nullptr, reinterpret_cast<std::uintptr_t>(d), bytes};
-    buffers_.push_back(b);
+    flush();
+    Buffer b{nullptr, reinterpret_cast<std::uintptr_t>(device_.take(bytes)), bytes};
     if (host_visible) {
-      check_alloc(cudaMallocHost(&b.host, bytes), bytes);
-      buffers_.back().host = b.host;
+      b.host = pinned_.take(bytes);
       if (init != nullptr) std::memcpy(b.host, init, bytes);
       else std::memset(b.host, 0, bytes);
     }
-    // On this device's stream, and waited for: the stream does not synchronize with
-    // the legacy default stream, and cudaMemset there returns before it is done, so a
-    // late memset could otherwise land on a kernel's output.
-    if (init != nullptr) check(cudaMemcpyAsync(d, init, bytes, cudaMemcpyHostToDevice, stream_), "upload");
-    else check(cudaMemsetAsync(d, 0, bytes, stream_), "memset");
-    check(cudaStreamSynchronize(stream_), "upload");
+    if (init != nullptr)
+      check(cudaMemcpyAsync(device_ptr(b), init, bytes, cudaMemcpyHostToDevice, stream_), "upload");
+    else
+      check(cudaMemsetAsync(device_ptr(b), 0, bytes, stream_), "memset");
     return b;
+  }
+
+  // The host writes into one array kept for this, whose pages are touched only once.
+  bool alloc_in_place(std::size_t bytes, Buffer* b, void** values) override {
+    flush();
+    *b = Buffer{nullptr, reinterpret_cast<std::uintptr_t>(device_.take(bytes)), bytes};
+    if (staging_bytes_ < bytes) {
+      staging_.reset(new char[bytes]);
+      staging_bytes_ = bytes;
+    }
+    pending_ = *b;
+    *values = staging_.get();
+    return true;
+  }
+
+  // The kernels of D173 and D174, as on Metal.
+  bool linearize_scales() const override { return true; }
+  bool forms_matrix() const override { return true; }
+  bool forms_matrix_on_device() const override { return true; }
+  // The device lists the tiles, so planning is cheap (1 measured as fast as 0 to 3).
+  double plan_iterations() const override { return 1; }
+  std::unique_ptr<gpu::MatrixSolver> matrix_solver(const std::vector<jba_gpu::FBlockDesc>& blocks,
+                                                   const std::vector<jba_gpu::Tile>& tiles) override {
+    return make_matrix_solver(blocks, tiles, stream_);
+  }
+
+  bool has_point_side() const override { return true; }
+  std::unique_ptr<gpu::PointSide> point_side(const gpu::PointSideData& data) override {
+    flush();
+    return make_point_side(data, stream_);
+  }
+
+  bool list_tiles(const gpu::TileListInput& in, Buffer* entries, std::vector<gpu::TileCount>* tiles) override {
+    flush();
+    jba::cuda::list_tiles(
+        in, stream_,
+        [this](std::size_t bytes) {
+          return Buffer{nullptr, reinterpret_cast<std::uintptr_t>(device_.take(bytes)), bytes};
+        },
+        entries, tiles);
+    return true;
   }
 
   std::size_t free_memory() const override {
     std::size_t free = 0, total = 0;
-    return cudaMemGetInfo(&free, &total) == cudaSuccess ? free : 0;
+    return cudaMemGetInfo(&free, &total) == cudaSuccess ? free + device_.left() : 0;
   }
 
   void scoped(const std::function<void()>& f) override {
-    DeviceScope scope(device_);
+    DeviceScope scope(device_id_);
     f();
   }
 
@@ -283,6 +390,7 @@ class CudaDevice final : public gpu::Device {
   }
 
   void bind(const gpu::Args& args, const Buffer& state) override {
+    flush();
     args_ = args;
     state_ = state;
   }
@@ -309,12 +417,23 @@ class CudaDevice final : public gpu::Device {
 #endif
 
  private:
-  static void* device_ptr(const Buffer& b) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(b.address)); }
-  jba_gpu::State* state_ptr() const { return static_cast<jba_gpu::State*>(device_ptr(state_)); }
+  jba_gpu::State* state_ptr() const { return device_ptr<jba_gpu::State>(state_); }
 
-  int device_ = 0;
+  // Sends what the host wrote after alloc_in_place.
+  void flush() {
+    if (pending_.bytes == 0) return;
+    check(cudaMemcpyAsync(device_ptr(pending_), staging_.get(), pending_.bytes, cudaMemcpyHostToDevice, stream_),
+          "upload");
+    pending_ = {};
+  }
+
+  int device_id_ = 0;
   cudaStream_t stream_ = nullptr;
-  std::vector<Buffer> buffers_;
+  SlabAllocator<DeviceMemory> device_{std::size_t{16} << 20};
+  SlabAllocator<PinnedMemory> pinned_{std::size_t{1} << 20};
+  std::unique_ptr<char[]> staging_;
+  std::size_t staging_bytes_ = 0;
+  Buffer pending_{};
   gpu::Args args_{};
   Buffer state_{};
 };

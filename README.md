@@ -128,9 +128,9 @@ just_ba.Backend.METAL` or `CUDA` in Python, or:
 build/cli/just-ba solve problem.jba --backend metal
 ```
 
-Both work in single precision on the GPU and take every decision in double on the
-host; their answers agree with the CPU's to single-precision tolerance, not bit for
-bit (document 03, D91). They share one kernel source and one host side (D96). Their
+Both do the bulk of the work in single precision on the GPU and take every decision in
+double, on the host or, for the points on CUDA, on the GPU (D175). Their answers agree
+with the CPU's to single-precision tolerance, not bit for bit (document 03, D91). They share one kernel source and one host side (D96). Their
 `sparse_schur` forms the reduced camera system and factorizes it, with Accelerate
 on Metal (its default, D92) and with NVIDIA cuDSS on CUDA when built with it (D98).
 The documentation site is built from `docs-site/` (`docs-site/README.md`).

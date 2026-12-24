@@ -18,13 +18,17 @@ namespace jba::gpu {
 // system of strategy B), every decision on the host in double (the cost of the
 // current and the candidate parameters, accepting a step, the retraction).
 // Camera-side factors and depth rows, few by comparison, are linearized on the host
-// in double and uploaded.
+// in double and uploaded. A device with double precision can take the points' part of
+// that double work instead (Device::point_side, D175).
 //
 // Two linear solvers (D92): sparse_schur forms the reduced camera system on the device
 // and factorizes it in double (Device::direct_solver), falling back to conjugate
 // gradients for a step whose single-precision system is not positive definite;
 // iterative_schur runs the CPU backend's implicit Schur complement with preconditioned
-// conjugate gradients entirely on the device. Results are the same from run to run.
+// conjugate gradients entirely on the device, or, once a solve has taken enough of
+// their iterations and where the device can (Device::forms_matrix, D174), forms the
+// same reduced system and runs them in double, on the host or on a device that has a
+// MatrixSolver (D176). Results are the same from run to run.
 //
 // options.linear_solver may be Auto: the backend then picks for this problem and
 // device (D102): sparse_schur where the device has a direct solver, unless the
@@ -70,10 +74,15 @@ class GpuBackend : public Backend {
 
 // Test hooks (tests/gpu_check.cpp): make the next `count` factorizations of strategy B
 // report `status`, or the next set-up of strategy B throw DoesNotFit, so the fallbacks
-// are tested without a broken matrix or a full device. Process-wide; not thread-safe.
+// are tested without a broken matrix or a full device. reject_matrices makes the next
+// `count` matrices iterative_schur formed count as not positive definite (D174), and
+// matrix_steps tells how many steps this process solved with one. Process-wide; not
+// thread-safe.
 namespace testing {
 void fail_factorizations(int count, FactorStatus status);
 void fail_direct_setup(bool fail);
+void reject_matrices(int count);
+int matrix_steps();
 }  // namespace testing
 
 }  // namespace jba::gpu

@@ -125,6 +125,10 @@ never formed. Each iteration applies it as a sequence of block products. Precond
 block-Jacobi on the camera blocks to start, with a stronger option later.
 - Needs no vendor solver at all. Works on every backend, including the browser.
 - Lowest memory.
+- As built, a solve that takes many iterations forms the matrix after all and runs the
+  same conjugate gradients on it: on the CPU (D172), and on Metal and WebGPU, where
+  the device forms it and the host iterates in double (D174). On CUDA the device
+  does both (D176).
 - Built first, because it needs nothing external. Whether it or strategy B is the
   default in the main size range is decided by the benchmark (see the size analysis
   below).
@@ -217,7 +221,15 @@ macros each, and one host side, `gpu::GpuBackend`, above a small device interfac
 (`jba/gpu/device.h`: buffers with a host side, dispatches of a kernel over threads
 or groups, and the direct factorization of option B). The structures the kernels
 share with the host are defined once (`jba/gpu/layout.h`). A GPU backend is that
-interface: Metal's is about 250 lines with Accelerate, CUDA's about 240 with cuDSS.
+interface: Metal's is about 250 lines with Accelerate, CUDA's about 490 with cuDSS.
+
+CUDA's device does more than that interface needs, because its host is across a bus and
+it has double precision (D175, D176). Three optional parts of the interface, each a
+source file of its own in `backends/cuda/src`, replace work the host does elsewhere: the
+points' side of a solve in double (`point_side.cu`), strategy B's tile lists
+(`tile_lists.cu`), and the conjugate gradients on the formed matrix (`matrix_cg.cu`). What
+crosses the bus during the iterations is then the cameras' values, the factors and
+single numbers. Problems with depth readings keep the points on the host.
 
 ## Precision
 
@@ -259,6 +271,12 @@ factorizes in double a reduced system formed in single precision; where that sys
 is not positive definite the step falls back to conjugate gradients instead of
 iterative refinement.
 
+On CUDA the same double-precision work is split (D175): the points, the reprojection cost
+and the whitened residuals are on the device, the cameras, the factors and the decision
+itself on the host. Conjugate gradients on the formed matrix run on the device in double
+too (D176). The linearization and the forming of the reduced system stay in single
+precision, as on Metal.
+
 ## Accumulation without float atomics
 
 Building the normal equations means adding many small blocks into shared rows. On
@@ -290,7 +308,7 @@ runtime types. CI checks that the checked-in generated files are current.
 | Backend | Kernels | Precision | Direct solver (option B) | Runtime dependencies |
 |---|---|---|---|---|
 | CPU (reference) | Host language, threads, SIMD | double | Not built yet (D92). Planned: Accelerate on Apple; a small built-in dense Cholesky elsewhere | None beyond the system |
-| CUDA (as built, milestone 5) | The shared kernel source, compiled by nvcc for the build machine's GPU unless architectures are given | single, with host double for decisions; double kernels not built | cuDSS's sparse Cholesky in double on the GPU, optional (`JBA_WITH_CUDSS`, D98); then the default | CUDA runtime, linked statically; when built with cuDSS, cuDSS and the cuBLAS and NVRTC it loads |
+| CUDA (as built, milestone 5) | The shared kernel source, compiled by nvcc for the build machine's GPU unless architectures are given | single; double for decisions, on the host for the cameras and on the device for the points and the reprojection cost (D175), and for conjugate gradients on the formed matrix (D176); the shared kernels are not built in double | cuDSS's sparse Cholesky in double on the GPU, optional (`JBA_WITH_CUDSS`, D98); then the default | CUDA runtime, linked statically; when built with cuDSS, cuDSS and the cuBLAS and NVRTC it loads |
 | Apple (as built, milestone 4) | Metal Shading Language: the shared kernel source behind the Metal prelude (D96), compiled at run time from embedded source | single, with host double for decisions | Accelerate's sparse Cholesky in double (the default there, D92) | System frameworks only (Metal, Foundation, Accelerate) |
 | WebGPU (stretch) | WGSL | single | none | Browser |
 
@@ -328,7 +346,9 @@ run time. Running out of device memory is a reported error with a CPU fallback; 
 free memory or its 32-bit indices, a set-up of B that still runs out starts again
 with option A, and a factorization that runs out part way hands the rest of the solve
 to A; asked for explicitly, B reports that it does not fit. A buffer that cannot be
-allocated for option A is a reported error; the fallback to the CPU is not built.
+allocated for option A is a reported error; the fallback to the CPU is not built. On
+CUDA the 10,000-image walk (9.6 million observations) peaks at 5.0 GB with option B and
+4.6 GB with option A (D175, D176).
 
 ## Repository layout
 
@@ -366,5 +386,5 @@ third_party/     reference solver build (Ceres), test-only
 | Default linear strategy (A, B or C) per problem size | Metal and CUDA with cuDSS: B wherever it fits the device, measured end to end from 16 to 10,000 images and on tracks of 8 to 100 images (D92, D98, D102). CPU: benchmark once it has B |
 | Preconditioner beyond block-Jacobi | Benchmark on ill-conditioned prior-heavy problems |
 | Symbolic tool | Decided: wrenfold (D45) |
-| Whether CUDA double is worth shipping | Accuracy results in single precision |
+| Whether the shared kernels are worth building in double on CUDA | Accuracy results in single precision. The points' side and the conjugate gradients on the formed matrix are in double already (D175, D176) |
 | Atomics fast mode on CUDA | Benchmark |

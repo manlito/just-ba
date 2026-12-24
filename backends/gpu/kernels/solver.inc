@@ -14,8 +14,11 @@
 //   JBA_SHARED        memory shared by a group;  JBA_BARRIER()  a group barrier
 //   JBA_SET_BAD(s), JBA_GET_BAD(s)  the State's flag for a block that is not
 //                     positive definite (an atomic on Metal)
+//   JBA_ALL_TILE_SHAPES, JBA_LINEARIZE_SCALES  optional (D173): compile-time tile
+//                     sizes for every camera model; linearize kernels that scale
 //
-// Single precision throughout; every decision is taken on the host in double.
+// Single precision throughout; every decision is taken in double outside these kernels:
+// on the host, or partly by the CUDA device's own (D175).
 //
 // Every accumulation is a gather in a fixed order (document 03, "Accumulation without
 // float atomics"): each output is written by one thread, and sums over long lists are
@@ -145,6 +148,23 @@ JBA_FUNC void correct(Corrector c, JBA_THREAD const float* r, JBA_THREAD float* 
 // library's (D46: R <- Exp(dtheta) R, t <- t + dt), whose rotation Jacobian is
 // J_theta - J_t x (R c).
 
+// With JBA_LINEARIZE_SCALES (Device::linearize_scales), Op::mode 1 applies the known
+// column scale here, as scale_observations would after: the same products.
+#ifdef JBA_LINEARIZE_SCALES
+#define JBA_LINEARIZE_SCALE(NP)                                                           \
+  if (op.mode == 1) {                                                                    \
+    const int po = a.o_pose[k], io = a.o_intr[k], e = a.point_off[j];                    \
+    if (po >= 0)                                                                         \
+      for (int c = 0; c < 12; ++c) jp[c] *= a.f_scale[po + c % 6];                       \
+    if (io >= 0 && a.has_intr)                                                           \
+      for (int c = 0; c < 2 * NP; ++c) jk[c] *= a.f_scale[io + c % NP];                  \
+    if (e >= 0)                                                                          \
+      for (int c = 0; c < 6; ++c) jx[c] *= a.e_scale[e + c % 3];                         \
+  }
+#else
+#define JBA_LINEARIZE_SCALE(NP)
+#endif
+
 #define JBA_LINEARIZE_KERNEL(NAME, NP)                                                    \
   JBA_KERNEL(linearize_##NAME) {                                                         \
     const uint k = gid;                                                                  \
@@ -201,6 +221,7 @@ JBA_FUNC void correct(Corrector c, JBA_THREAD const float* r, JBA_THREAD float* 
       if (pmask & (1u << c)) jp[c] = jp[6 + c] = 0;                                      \
     if (a.point_off[j] < 0)                                                              \
       for (int c = 0; c < 6; ++c) jx[c] = 0;                                             \
+    JBA_LINEARIZE_SCALE(NP)                                                              \
     a.r[2 * k] = r[0];                                                                   \
     a.r[2 * k + 1] = r[1];                                                               \
     for (int c = 0; c < 12; ++c) a.Jp[12 * k + c] = jp[c];                               \
@@ -776,6 +797,14 @@ JBA_KERNEL(schur_tiles) {
   if (na == 6 && nb == 6) tile_sums<6, 6>(a, TC, i, na, nb, acc);
   else if (na == 6 && nb == 4) tile_sums<6, 4>(a, TC, i, na, nb, acc);
   else if (na == 4 && nb == 4) tile_sums<4, 4>(a, TC, i, na, nb, acc);
+#ifdef JBA_ALL_TILE_SHAPES  // the shapes with 3, 5 and 8 free intrinsics columns too
+  else if (na == 6 && nb == 5) tile_sums<6, 5>(a, TC, i, na, nb, acc);
+  else if (na == 5 && nb == 5) tile_sums<5, 5>(a, TC, i, na, nb, acc);
+  else if (na == 6 && nb == 8) tile_sums<6, 8>(a, TC, i, na, nb, acc);
+  else if (na == 8 && nb == 8) tile_sums<8, 8>(a, TC, i, na, nb, acc);
+  else if (na == 6 && nb == 3) tile_sums<6, 3>(a, TC, i, na, nb, acc);
+  else if (na == 3 && nb == 3) tile_sums<3, 3>(a, TC, i, na, nb, acc);
+#endif
   else tile_sums<0, 0>(a, TC, i, na, nb, acc);
   for (int c = 0; c < nv; ++c) buf[c * kTileThreads + i] = acc[c];
   JBA_BARRIER();
