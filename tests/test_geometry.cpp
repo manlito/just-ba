@@ -70,6 +70,27 @@ int main() {
     std::printf("%-15s unproject round trip: worst bearing error %.3g\n", std::string(jba::model_name(m)).c_str(), worst);
     EXPECT(worst < 1e-10);
   }
+  // A phone's wide lens (calibrated, 3024 x 4032 pixels), whose corners lie 60 degrees off
+  // the axis at a distorted radius of 1.6. The polynomial turns back at 73 degrees (1.28
+  // rad, radius 2.06), so Newton's method started at the radius fails there. Every pixel
+  // has its ray, and so does everything up to the turn; past it there is none.
+  {
+    const double k[8] = {1575.8, 1584.9, 1515, 2028.3, 0.38542, -0.078526, 0.39853, -0.21703};
+    double worst = 0, b[3], x, y;
+    for (int px = 0; px <= 3024; px += 56) {
+      for (int py = 0; py <= 4032; py += 56) {
+        EXPECT(jba::unproject(CameraModel::OpenCVFisheye, k, px, py, b));
+        EXPECT(std::acos(b[2]) < 1.05);
+        EXPECT(jba::project(CameraModel::OpenCVFisheye, k, b, &x, &y));
+        worst = std::max({worst, std::abs(x - px), std::abs(y - py)});
+      }
+    }
+    std::printf("wide phone lens: worst round trip %.3g px\n", worst);
+    EXPECT(worst < 1e-9);
+    EXPECT(jba::unproject(CameraModel::OpenCVFisheye, k, k[2] + 2.0602 * k[0], k[3], b));
+    EXPECT(std::acos(b[2]) < 1.2813);
+    EXPECT(!jba::unproject(CameraModel::OpenCVFisheye, k, k[2] + 2.0604 * k[0], k[3], b));
+  }
   // Behind the camera, no projection.
   {
     double k[4] = {500, 500, 320, 240}, x, y;

@@ -108,6 +108,57 @@ double fisheye_theta_d(const double* k, double theta) {
   return theta * (1 + t2 * (k[4] + t2 * (k[5] + t2 * (k[6] + t2 * k[7]))));
 }
 
+double fisheye_dtheta_d(const double* k, double theta) {
+  const double t2 = theta * theta;
+  return 1 + t2 * (3 * k[4] + t2 * (5 * k[5] + t2 * (7 * k[6] + t2 * 9 * k[7])));
+}
+
+constexpr double kHalfPi = 1.5707963267948966;
+
+// theta_d(theta) = rd by Newton's method from rd. False if it leaves the lens's range.
+bool fisheye_theta_newton(const double* k, double rd, double& theta) {
+  theta = rd;
+  for (int it = 0; it < 100; ++it) {
+    const double f = fisheye_theta_d(k, theta) - rd;
+    const double df = fisheye_dtheta_d(k, theta);
+    if (!(df > 0)) return false;
+    const double step = f / df;
+    theta -= step;
+    if (std::abs(step) < 1e-14 * std::max(1.0, theta)) return theta > 0 && theta < kHalfPi;
+  }
+  return false;
+}
+
+// The same by bisection between the axis and the angle where theta_d stops growing:
+// the lens's range. False only for a radius outside it.
+bool fisheye_theta_bisect(const double* k, double rd, double& theta) {
+  constexpr int kSteps = 256;
+  double lo = 0, hi = 0;
+  for (int i = 1;; ++i) {
+    if (i == kSteps) return false;  // 90 degrees or more off the axis
+    lo = hi;
+    hi = kHalfPi * i / kSteps;
+    if (!(fisheye_dtheta_d(k, hi) > 0)) {
+      // theta_d turns back in this step: up to the turn, then no further.
+      double rising = lo;
+      for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (rising + hi);
+        (fisheye_dtheta_d(k, mid) > 0 ? rising : hi) = mid;
+      }
+      hi = rising;
+      if (fisheye_theta_d(k, hi) < rd) return false;
+      break;
+    }
+    if (fisheye_theta_d(k, hi) >= rd) break;
+  }
+  for (int it = 0; it < 60; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    (fisheye_theta_d(k, mid) < rd ? lo : hi) = mid;
+  }
+  theta = 0.5 * (lo + hi);
+  return true;
+}
+
 }  // namespace
 
 bool project(CameraModel model, const double* k, const double* p, double* x, double* y) {
@@ -145,24 +196,13 @@ bool undistort(CameraModel model, const double* k, double x, double y, double* u
   const double ud = (x - cx) / fx, vd = (y - cy) / fy;
   double u = ud, v = vd;
   if (model == CameraModel::OpenCVFisheye) {
-    // theta_d(theta) = r_d, solved by Newton's method for theta in [0, pi/2).
+    // theta_d(theta) = r_d for theta in [0, pi/2). Newton's method starts at r_d, which
+    // for a wide lens lies past the turn of theta_d near the image's corners, although
+    // the angle itself does not: those are bisected.
     const double rd = std::sqrt(ud * ud + vd * vd);
     if (rd > 1e-12) {
-      double theta = rd;
-      bool ok = false;
-      for (int it = 0; it < 100; ++it) {
-        const double t2 = theta * theta;
-        const double f = fisheye_theta_d(k, theta) - rd;
-        const double df = 1 + t2 * (3 * k[4] + t2 * (5 * k[5] + t2 * (7 * k[6] + t2 * 9 * k[7])));
-        if (!(df > 0)) return false;
-        const double step = f / df;
-        theta -= step;
-        if (std::abs(step) < 1e-14 * std::max(1.0, theta)) {
-          ok = true;
-          break;
-        }
-      }
-      if (!ok || !(theta > 0) || !(theta < 1.5707963267948966)) return false;
+      double theta = 0;
+      if (!fisheye_theta_newton(k, rd, theta) && !fisheye_theta_bisect(k, rd, theta)) return false;
       const double r = std::tan(theta);
       u = ud * r / rd;
       v = vd * r / rd;

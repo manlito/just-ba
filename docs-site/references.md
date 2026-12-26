@@ -51,7 +51,8 @@ CVPR 2016. <https://colmap.github.io>. BSD 3-Clause licence.
 
 - The camera models take COLMAP's names, ids and parameter order (see
   [Camera models](_generated/cameras.md)).
-- Undistortion iterates as COLMAP's `IterativeUndistortion` does.
+- Undistortion iterates as COLMAP's `IterativeUndistortion` does; a fisheye pixel where
+  that leaves the lens's range is bisected instead.
 - When nothing else fixes the scale, the gauge holds one translation coordinate, as
   COLMAP does.
 - `export_colmap` writes COLMAP's text or binary model format.
